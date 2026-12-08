@@ -349,6 +349,28 @@ def init_db():
                 creado_en TIMESTAMP DEFAULT NOW()
             )
         """)
+        # Historial de auditoría (mismo patrón que partidas_historial) para aprobación de fotos,
+        # cambios de fechas del cronograma/Gantt y aprobación de gastos.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS auditoria (
+                id SERIAL PRIMARY KEY,
+                proyecto_codigo VARCHAR(50) NOT NULL,
+                modulo VARCHAR(30) NOT NULL,
+                registro_id INTEGER,
+                accion VARCHAR(40) NOT NULL,
+                usuario VARCHAR(100) DEFAULT 'Admin',
+                razon TEXT NOT NULL DEFAULT '',
+                cambios JSONB NOT NULL DEFAULT '[]',
+                creado_en TIMESTAMP DEFAULT NOW()
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_auditoria_proyecto ON auditoria (proyecto_codigo, modulo, creado_en DESC)")
+        # Aprobación de gastos manuales. Los gastos que ya existían quedan 'aprobado' (DEFAULT al agregar la columna);
+        # los nuevos se insertan como 'pendiente' salvo que los registre el admin principal.
+        cur.execute("ALTER TABLE gastos_manuales ADD COLUMN IF NOT EXISTS estado VARCHAR(20) DEFAULT 'aprobado'")
+        cur.execute("ALTER TABLE gastos_manuales ADD COLUMN IF NOT EXISTS registrado_por VARCHAR(100)")
+        cur.execute("ALTER TABLE gastos_manuales ADD COLUMN IF NOT EXISTS revisado_por VARCHAR(100)")
+        cur.execute("ALTER TABLE gastos_manuales ADD COLUMN IF NOT EXISTS revisado_en TIMESTAMP")
         conn.commit()
         cur.close()
         conn.close()
@@ -459,6 +481,40 @@ def guardar_historial_partidas(codigo, usuario, razon, cambios):
         registrar_error_db(f"historial de partidas {codigo}", e)
         return False
 
+def proyecto_codigo_de(tabla, registro_id):
+    """Código de proyecto de un registro de gastos/fotos/cronograma (None si no existe)."""
+    if tabla not in ("fotos_obra", "gastos_manuales", "cronograma"):
+        raise ValueError("tabla no permitida")
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute(f"SELECT proyecto_codigo FROM {tabla} WHERE id = %s", (registro_id,))
+        row = cur.fetchone()
+        cur.close(); conn.close()
+        return row[0] if row else None
+    except Exception as e:
+        print(f"[DB] Error buscando proyecto de {tabla}#{registro_id}: {e}")
+        return None
+
+def usuario_actual():
+    return session.get("admin_user") or "Admin"
+
+def leer_razon(data):
+    """Razón del cambio enviada por el frontend (recortada a 500 caracteres)."""
+    return (data.get("razon") or "").strip()[:500]
+
+def registrar_auditoria(cur, codigo, modulo, registro_id, accion, razon, cambios):
+    """Inserta una entrada de historial usando el cursor de la transacción en curso,
+    para que el cambio y su registro se guarden juntos o no se guarde ninguno."""
+    cur.execute("""
+        INSERT INTO auditoria (proyecto_codigo, modulo, registro_id, accion, usuario, razon, cambios)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+    """, (codigo, modulo, registro_id, accion, usuario_actual(), razon or "", json.dumps(cambios, default=str)))
+
+def _fecha_str(v):
+    if v is None or v == "":
+        return None
+    return v.isoformat() if hasattr(v, "isoformat") else str(v)[:10]
 def init_storage_columns():
     """Columnas para guardar la llave del archivo en el bucket en lugar del base64."""
     if not DATABASE_URL:
@@ -951,7 +1007,7 @@ def api_proyectos():
             cur = conn.cursor(cursor_factory=RealDictCursor)
             cur.execute("""
                 SELECT partida_codigo, id, fecha, descripcion, monto, tipo, comprobante_tipo
-                FROM gastos_manuales WHERE proyecto_codigo = %s
+                FROM gastos_manuales WHERE proyecto_codigo = %s AND COALESCE(estado, 'aprobado') = 'aprobado'
                 ORDER BY fecha DESC
             """, (cod,))
             gastos_manuales_rows = cur.fetchall()
@@ -1184,6 +1240,55 @@ def historial_partidas(codigo):
         return jsonify({"ok": True, "historial": historial})
     except Exception as e:
         return error_db(f"leer historial de partidas {codigo}", e, msg="No se pudo leer el historial.")
+
+MODULOS_AUDITORIA = {"fotos": "fotos_bitacora", "cronograma": "cronograma", "gastos": "gastos_manuales"}
+
+@app.route("/api/historial/<codigo>", methods=["GET"])
+def historial_auditoria(codigo):
+    """Historial de aprobaciones de fotos, cambios del cronograma y aprobación de gastos.
+    ?modulo=fotos|cronograma|gastos filtra; ?registro_id=N filtra un registro. Solo personal interno."""
+    codigo = codigo.strip().upper()
+    modulo = request.args.get("modulo") or None
+    if modulo and modulo not in MODULOS_AUDITORIA:
+        return jsonify({"ok": False, "msg": "Módulo inválido"}), 400
+    if not es_staff() or not puede_ver_proyecto(codigo):
+        return no_autorizado()
+    modulos = [modulo] if modulo else list(MODULOS_AUDITORIA)
+    modulos = [m for m in modulos if tiene_modulo(MODULOS_AUDITORIA[m])]
+    if not modulos:
+        return jsonify({"ok": False, "msg": "No autorizado"}), 403
+    registro_id = request.args.get("registro_id", type=int)
+    if not DATABASE_URL:
+        return jsonify({"ok": True, "historial": []})
+    try:
+        conn = get_db()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT modulo, registro_id, accion, usuario, razon, cambios, creado_en FROM auditoria
+            WHERE proyecto_codigo = %s AND modulo = ANY(%s)
+              AND (%s::int IS NULL OR registro_id = %s::int)
+            ORDER BY creado_en DESC LIMIT 200
+        """, (codigo, modulos, registro_id, registro_id))
+        rows = cur.fetchall()
+        cur.close(); conn.close()
+        historial = []
+        for r in rows:
+            cambios_r = r["cambios"]
+            if isinstance(cambios_r, str):
+                cambios_r = json.loads(cambios_r)
+            historial.append({
+                "modulo": r["modulo"],
+                "registro_id": r["registro_id"],
+                "accion": r["accion"],
+                "usuario": r["usuario"],
+                "razon": r["razon"],
+                "cambios": cambios_r,
+                "fecha": r["creado_en"].strftime("%Y-%m-%d %H:%M") if r["creado_en"] else ""
+            })
+        return jsonify({"ok": True, "historial": historial})
+    except Exception as e:
+        print(f"[DB] Error historial {codigo}: {e}")
+        return jsonify({"ok": False, "msg": "No se pudo leer el historial"}), 500
 
 @app.route("/api/admin/proyectos-lista")
 def lista_proyectos():
@@ -1645,6 +1750,23 @@ def generar_cronograma():
     if not puede_borrar(codigo, "cronograma"):
         return no_autorizado()
 
+    # Regenerar reemplaza todas las fechas del Gantt: si ya hay cronograma, exige razón (queda en historial)
+    razon = leer_razon(data)
+    try:
+        conn = get_db()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT capitulo, fecha_inicio_plan, fecha_fin_plan, pct_avance
+            FROM cronograma WHERE proyecto_codigo = %s ORDER BY orden
+        """, (codigo,))
+        cronograma_previo = cur.fetchall()
+        cur.close(); conn.close()
+    except Exception as e:
+        print(f"[CRONOGRAMA] Error leyendo cronograma previo de {codigo}: {e}")
+        return jsonify({"ok": False, "msg": "No se pudo leer el cronograma actual"}), 500
+    if cronograma_previo and not razon:
+        return jsonify({"ok": False, "msg": "Debe indicar la razón para regenerar el cronograma"}), 400
+
     proyectos = get_proyectos()
     if codigo not in proyectos:
         return jsonify({"ok": False, "msg": "Proyecto no encontrado"}), 404
@@ -1742,6 +1864,14 @@ Devolvé ÚNICAMENTE JSON válido sin backticks:
                 "estado": "pendiente"
             })
 
+        cambios_crono = []
+        if cronograma_previo:
+            cambios_crono.append(f"Cronograma anterior ({len(cronograma_previo)} capítulos) reemplazado")
+            for r in cronograma_previo:
+                cambios_crono.append(f"Antes '{r['capitulo']}': {_fecha_str(r['fecha_inicio_plan'])} → {_fecha_str(r['fecha_fin_plan'])} ({r['pct_avance'] or 0}%)")
+        cambios_crono.append(f"Nuevo cronograma: {len(capitulos_resultado)} capítulos desde {fecha_inicio}")
+        registrar_auditoria(cur, codigo, "cronograma", None,
+                            "regenerado" if cronograma_previo else "generado", razon, cambios_crono)
         conn.commit()
         cur.close(); conn.close()
 
@@ -1773,7 +1903,15 @@ def get_cronograma(codigo):
         """, (codigo,))
         rows = cur.fetchall()
         cur.close(); conn.close()
-        return jsonify([dict(r) for r in rows])
+        # Fechas en ISO (YYYY-MM-DD): Flask 3 ignora app.json_encoder y las mandaría como
+        # "Tue, 01 Dec 2026 00:00:00 GMT", que los <input type="date"> no aceptan.
+        resultado = []
+        for r in rows:
+            r = dict(r)
+            for k in ("fecha_inicio_plan", "fecha_fin_plan", "fecha_inicio_real", "fecha_fin_real"):
+                r[k] = _fecha_str(r[k])
+            resultado.append(r)
+        return jsonify(resultado)
     except Exception as e:
         registrar_error_db(f"lectura {request.path}", e)
         return jsonify({"error": str(e)}), 500
@@ -1781,50 +1919,100 @@ def get_cronograma(codigo):
 
 @app.route("/api/cronograma/actualizar", methods=["POST"])
 def actualizar_cronograma():
-    """Actualiza % de avance, fechas reales y estado de un capítulo."""
-    if "tipo" not in session:
+    """Actualiza % de avance, fechas reales y estado de un capítulo.
+    Cambiar fechas exige una razón; todo cambio queda en el historial (auditoria)."""
+    # Solo personal interno (los clientes no modifican el cronograma)
+    if not session.get("admin"):
         return jsonify({"error": "No autorizado"}), 401
 
     data = request.json or {}
     cap_id = data.get("id")
+    razon = leer_razon(data)
     if not puede_editar(proyecto_de_registro("cronograma", cap_id), "cronograma"):
         return no_autorizado()
-    pct = data.get("pct_avance")
-    estado = data.get("estado")
-    fecha_inicio_real = data.get("fecha_inicio_real")
-    fecha_fin_real = data.get("fecha_fin_real")
 
     try:
         conn = get_db()
-        cur = conn.cursor()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute("""
-            UPDATE cronograma SET
-                pct_avance = COALESCE(%s, pct_avance),
-                estado = COALESCE(%s, estado),
-                fecha_inicio_real = COALESCE(%s::date, fecha_inicio_real),
-                fecha_fin_real = COALESCE(%s::date, fecha_fin_real)
+            SELECT proyecto_codigo, capitulo, pct_avance, estado, fecha_inicio_real, fecha_fin_real
+            FROM cronograma WHERE id = %s FOR UPDATE
+        """, (cap_id,))
+        actual = cur.fetchone()
+        if not actual:
+            cur.close(); conn.close()
+            return jsonify({"ok": False, "msg": "Capítulo no encontrado"}), 404
+
+        nuevo = {
+            "pct_avance": actual["pct_avance"],
+            "estado": actual["estado"],
+            "fecha_inicio_real": _fecha_str(actual["fecha_inicio_real"]),
+            "fecha_fin_real": _fecha_str(actual["fecha_fin_real"]),
+        }
+        if data.get("pct_avance") is not None:
+            try:
+                nuevo["pct_avance"] = max(0, min(100, int(data["pct_avance"])))
+            except (TypeError, ValueError):
+                cur.close(); conn.close()
+                return jsonify({"ok": False, "msg": "% de avance inválido"}), 400
+        if data.get("estado"):
+            nuevo["estado"] = str(data["estado"])[:30]
+        for campo in ("fecha_inicio_real", "fecha_fin_real"):
+            if campo in data:
+                valor = data.get(campo) or None
+                if valor:
+                    try:
+                        valor = date.fromisoformat(str(valor)[:10]).isoformat()
+                    except ValueError:
+                        cur.close(); conn.close()
+                        return jsonify({"ok": False, "msg": f"Fecha inválida: {valor}"}), 400
+                nuevo[campo] = valor
+
+        etiquetas = {"pct_avance": "% avance", "estado": "Estado",
+                     "fecha_inicio_real": "Inicio real", "fecha_fin_real": "Fin real"}
+        anterior = {
+            "pct_avance": actual["pct_avance"], "estado": actual["estado"],
+            "fecha_inicio_real": _fecha_str(actual["fecha_inicio_real"]),
+            "fecha_fin_real": _fecha_str(actual["fecha_fin_real"]),
+        }
+        cambios = [f"{etiquetas[k]}: {anterior[k] if anterior[k] is not None else '—'} → {nuevo[k] if nuevo[k] is not None else '—'}"
+                   for k in etiquetas if anterior[k] != nuevo[k]]
+        cambia_fechas = any(anterior[k] != nuevo[k] for k in ("fecha_inicio_real", "fecha_fin_real"))
+
+        if not cambios:
+            cur.close(); conn.close()
+            return jsonify({"ok": True, "msg": "Sin cambios"})
+        if cambia_fechas and not razon:
+            cur.close(); conn.close()
+            return jsonify({"ok": False, "msg": "Debe indicar la razón del cambio de fechas"}), 400
+
+        cur.execute("""
+            UPDATE cronograma SET pct_avance = %s, estado = %s,
+                fecha_inicio_real = %s::date, fecha_fin_real = %s::date
             WHERE id = %s
-            RETURNING proyecto_codigo, capitulo
-        """, (pct, estado, fecha_inicio_real, fecha_fin_real, cap_id))
-        row = cur.fetchone()
+        """, (nuevo["pct_avance"], nuevo["estado"], nuevo["fecha_inicio_real"], nuevo["fecha_fin_real"], cap_id))
+        registrar_auditoria(cur, actual["proyecto_codigo"], "cronograma", cap_id,
+                            "cambio_fechas" if cambia_fechas else "cambio_avance", razon,
+                            [f"Capítulo '{actual['capitulo']}'"] + cambios)
         conn.commit()
         cur.close(); conn.close()
-        if not row:
-            return jsonify({"ok": False, "msg": "Capítulo no encontrado: no se guardó ningún cambio."}), 404
+    except Exception as e:
+        return error_db(f"actualizar cronograma (capítulo {cap_id})", e)
 
-        # Notificar al cliente
-        if row:
-            codigo_proy, capitulo = row
+    # Notificar al cliente (no bloquea si falla)
+    if anterior["pct_avance"] != nuevo["pct_avance"]:
+        try:
+            codigo_proy, capitulo = actual["proyecto_codigo"], actual["capitulo"]
             email, nombre_cli = get_email_cliente(codigo_proy)
             if email:
                 proyectos = get_proyectos()
                 nombre_proy = proyectos.get(codigo_proy, {}).get("nombre", codigo_proy)
                 enviar_notificacion_email(email, nombre_cli, nombre_proy, "avance",
-                    f"Se actualizó el avance del capítulo <strong>{html.escape(capitulo or '')}</strong> a <strong>{html.escape(str(pct))}%</strong>.")
+                    f"Se actualizó el avance del capítulo <strong>{html.escape(capitulo or '')}</strong> a <strong>{html.escape(str(nuevo['pct_avance']))}%</strong>.")
+        except Exception as e:
+            print(f"[CRONOGRAMA] Error en notificación: {e}")
 
-        return jsonify({"ok": True})
-    except Exception as e:
-        return error_db(f"actualizar cronograma (capítulo {cap_id})", e)
+    return jsonify({"ok": True})
 
 
 @app.route("/api/bitacora/<codigo>")
@@ -2065,64 +2253,89 @@ def eliminar_bitacora(entrada_id):
 
 @app.route("/api/fotos/aprobar", methods=["POST"])
 def aprobar_foto():
-    """Admin aprueba una foto y confirma el % de avance (los residentes no aprueban su propio avance)."""
+    """Admin aprueba una foto y confirma el % de avance (los residentes no aprueban su propio avance).
+    Exige razón; la aprobación y el cambio de avance del capítulo quedan en el historial."""
     data = request.json or {}
     foto_id = data.get("id")
     if not puede_borrar(proyecto_de_registro("fotos_obra", foto_id), "fotos_bitacora"):
         return no_autorizado()
-    pct_confirmado = data.get("pct_confirmado")
+    razon = leer_razon(data)
+    if not razon:
+        return jsonify({"ok": False, "msg": "Debe indicar la razón de la aprobación"}), 400
+    try:
+        pct_confirmado = max(0, min(100, int(data.get("pct_confirmado"))))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "% de avance inválido"}), 400
 
     try:
         conn = get_db()
-        cur = conn.cursor()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute("""
-            UPDATE fotos_obra SET aprobado = TRUE, pct_confirmado = %s WHERE id = %s
-            RETURNING proyecto_codigo, capitulo
-        """, (pct_confirmado, foto_id))
-        row = cur.fetchone()
-        conn.commit()
-        if not row:
+            SELECT proyecto_codigo, capitulo, fecha, autor, pct_estimado, aprobado
+            FROM fotos_obra WHERE id = %s FOR UPDATE
+        """, (foto_id,))
+        foto = cur.fetchone()
+        if not foto:
             cur.close(); conn.close()
-            return jsonify({"ok": False, "msg": "Foto no encontrada: no se aprobó nada."}), 404
+            return jsonify({"ok": False, "msg": "Foto no encontrada"}), 404
+        if foto["aprobado"]:
+            cur.close(); conn.close()
+            return jsonify({"ok": False, "msg": "La foto ya estaba aprobada"}), 400
 
-        # Actualizar cronograma (separado: la aprobación de la foto ya quedó guardada)
+        codigo_proy, capitulo = foto["proyecto_codigo"], foto["capitulo"]
+        cur.execute("UPDATE fotos_obra SET aprobado = TRUE, pct_confirmado = %s WHERE id = %s",
+                    (pct_confirmado, foto_id))
+        cambios = [f"Foto #{foto_id} del {_fecha_str(foto['fecha'])} ({foto['autor'] or '—'}), capítulo '{capitulo or 'General'}'",
+                   f"% estimado: {foto['pct_estimado'] if foto['pct_estimado'] is not None else '—'} → % confirmado: {pct_confirmado}"]
+
+        # Actualizar cronograma (con savepoint: si falla, la aprobación se guarda igual)
         aviso = None
-        if pct_confirmado is not None:
-            try:
-                cur.execute("""
-                    UPDATE cronograma SET pct_avance = %s,
-                        estado = CASE WHEN %s >= 100 THEN 'completado'
-                                      WHEN %s > 0 THEN 'en_curso'
-                                      ELSE estado END
-                    WHERE proyecto_codigo = %s AND LOWER(capitulo) = LOWER(%s)
-                """, (pct_confirmado, pct_confirmado, pct_confirmado, row[0], row[1]))
-                actualizados = cur.rowcount
-                conn.commit()
-                if actualizados == 0:
-                    aviso = (f"La foto quedó aprobada, pero el cronograma NO se actualizó: no hay un capítulo "
-                             f"llamado '{row[1] or '(sin capítulo)'}' en el cronograma de este proyecto.")
-            except Exception as e2:
-                conn.rollback()
-                registrar_error_db(f"aprobar foto {foto_id} → actualizar cronograma", e2)
-                aviso = "La foto quedó aprobada, pero no se pudo actualizar el % en el cronograma. Actualizalo a mano."
-
-        cur.close(); conn.close()
-
-        # Notificar al cliente (no bloquea si falla)
         try:
-            codigo_proy, capitulo = row
-            email, nombre_cli = get_email_cliente(codigo_proy)
-            if email:
-                proyectos = get_proyectos()
-                nombre_proy = proyectos.get(codigo_proy, {}).get("nombre", codigo_proy)
-                enviar_notificacion_email(email, nombre_cli, nombre_proy, "foto",
-                    f"Nueva foto aprobada del capítulo <strong>{capitulo}</strong> con avance de <strong>{pct_confirmado}%</strong>.")
-        except Exception as e3:
-            log.warning("[APROBAR] Error en notificación: %s", e3)
+            cur.execute("SAVEPOINT crono")
+            cur.execute("""
+                SELECT id, pct_avance FROM cronograma
+                WHERE proyecto_codigo = %s AND LOWER(capitulo) = LOWER(%s)
+            """, (codigo_proy, capitulo))
+            caps = cur.fetchall()
+            cur.execute("""
+                UPDATE cronograma SET pct_avance = %s,
+                    estado = CASE WHEN %s >= 100 THEN 'completado'
+                                  WHEN %s > 0 THEN 'en_curso'
+                                  ELSE estado END
+                WHERE proyecto_codigo = %s AND LOWER(capitulo) = LOWER(%s)
+            """, (pct_confirmado, pct_confirmado, pct_confirmado, codigo_proy, capitulo))
+            cur.execute("RELEASE SAVEPOINT crono")
+            for c in caps:
+                if c["pct_avance"] != pct_confirmado:
+                    cambios.append(f"Avance del capítulo en cronograma: {c['pct_avance'] or 0}% → {pct_confirmado}%")
+            if not caps:
+                cambios.append("El capítulo no existe en el cronograma: no se actualizó el avance")
+                aviso = (f"La foto quedó aprobada, pero el cronograma NO se actualizó: no hay un capítulo "
+                         f"llamado '{capitulo or '(sin capítulo)'}' en el cronograma de este proyecto.")
+        except Exception as e2:
+            cur.execute("ROLLBACK TO SAVEPOINT crono")
+            registrar_error_db(f"aprobar foto {foto_id} → actualizar cronograma", e2)
+            cambios.append("No se pudo actualizar el avance en el cronograma")
+            aviso = "La foto quedó aprobada, pero no se pudo actualizar el % en el cronograma. Actualizalo a mano."
 
-        return jsonify({"ok": True, "aviso": aviso} if aviso else {"ok": True})
+        registrar_auditoria(cur, codigo_proy, "fotos", foto_id, "aprobacion", razon, cambios)
+        conn.commit()
+        cur.close(); conn.close()
     except Exception as e:
         return error_db(f"aprobar foto {foto_id}", e, msg="No se pudo aprobar la foto. Intentá de nuevo.")
+
+    # Notificar al cliente (no bloquea si falla)
+    try:
+        email, nombre_cli = get_email_cliente(codigo_proy)
+        if email:
+            proyectos = get_proyectos()
+            nombre_proy = proyectos.get(codigo_proy, {}).get("nombre", codigo_proy)
+            enviar_notificacion_email(email, nombre_cli, nombre_proy, "foto",
+                f"Nueva foto aprobada del capítulo <strong>{html.escape(capitulo or '')}</strong> con avance de <strong>{html.escape(str(pct_confirmado))}%</strong>.")
+    except Exception as e3:
+        print(f"[APROBAR] Error en notificación: {e3}")
+
+    return jsonify({"ok": True, "aviso": aviso} if aviso else {"ok": True})
 
 # ═══════════════════════════════════════════════════════════════
 # MÓDULO: GASTOS MANUALES (sin factura)
@@ -2139,11 +2352,13 @@ def get_gastos(codigo):
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute("""
             SELECT id, fecha, partida_codigo, partida_nombre, descripcion,
-                   monto, tipo, comprobante_tipo, creado_en
+                   monto, tipo, comprobante_tipo, creado_en,
+                   COALESCE(estado, 'aprobado') AS estado, registrado_por, revisado_por, revisado_en
             FROM gastos_manuales
             WHERE proyecto_codigo = %s
+              AND (%s OR COALESCE(estado, 'aprobado') = 'aprobado')
             ORDER BY fecha DESC, id DESC
-        """, (codigo,))
+        """, (codigo, session.get("tipo") != "cliente"))
         rows = cur.fetchall()
         cur.close(); conn.close()
         return jsonify([dict(r) for r in rows])
@@ -2214,48 +2429,126 @@ def agregar_gasto():
         else:
             comprobante_b64 = base64.b64encode(file_bytes).decode("utf-8")
 
+    # Los gastos quedan pendientes hasta que el admin principal los apruebe; los suyos se aprueban al registrarlos
+    auto_aprobado = es_admin_principal()
+    estado = "aprobado" if auto_aprobado else "pendiente"
+
     try:
         conn = get_db()
         cur = conn.cursor()
         cur.execute("""
             INSERT INTO gastos_manuales
                 (proyecto_codigo, fecha, partida_codigo, partida_nombre,
-                 descripcion, monto, tipo, comprobante_b64, comprobante_tipo, comprobante_key)
-            VALUES (%s, %s::date, %s, %s, %s, %s, %s, %s, %s, %s)
+                 descripcion, monto, tipo, comprobante_b64, comprobante_tipo, comprobante_key,
+                 estado, registrado_por, revisado_por, revisado_en)
+            VALUES (%s, %s::date, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id
         """, (codigo, fecha or "today", partida_codigo, partida_nombre,
-              descripcion, monto_num, tipo, comprobante_b64, comprobante_tipo, comprobante_key))
+              descripcion, monto_num, tipo, comprobante_b64, comprobante_tipo, comprobante_key,
+              estado, usuario_actual(),
+              usuario_actual() if auto_aprobado else None,
+              datetime.now() if auto_aprobado else None))
         new_id = cur.fetchone()[0]
+        registrar_auditoria(cur, codigo, "gastos", new_id,
+                            "registro_aprobado" if auto_aprobado else "registro", "",
+                            [f"Gasto #{new_id}: '{descripcion[:120]}' ₡{monto_num:,.0f} en partida {partida_codigo} {partida_nombre}",
+                             f"Estado inicial: {estado}"])
         conn.commit()
         cur.close(); conn.close()
-
-        # Notificar al cliente
-        try:
-            email, nombre_cli = get_email_cliente(codigo)
-            if email:
-                proyectos = get_proyectos()
-                nombre_proy = proyectos.get(codigo, {}).get("nombre", codigo)
-                enviar_notificacion_email(email, nombre_cli, nombre_proy, "avance",
-                    f"Se registró un gasto de <strong>₡{monto_num:,.0f}</strong> en la partida <strong>{html.escape(partida_nombre)}</strong>.")
-        except Exception as e:
-            print(f"[GASTOS] Error notificación: {e}")
-
-        return jsonify({"ok": True, "id": new_id})
     except Exception as e:
         storage.borrar(comprobante_key)
         return error_db(f"agregar gasto {codigo}", e, msg="No se pudo registrar el gasto en la base de datos. Intentá de nuevo.")
 
+    if auto_aprobado:
+        notificar_gasto_cliente(codigo, monto_num, partida_nombre)
+
+    return jsonify({"ok": True, "id": new_id, "estado": estado})
+
+
+def notificar_gasto_cliente(codigo, monto_num, partida_nombre):
+    """Avisa al cliente de un gasto aprobado (no bloquea si falla)."""
+    try:
+        email, nombre_cli = get_email_cliente(codigo)
+        if email:
+            proyectos = get_proyectos()
+            nombre_proy = proyectos.get(codigo, {}).get("nombre", codigo)
+            enviar_notificacion_email(email, nombre_cli, nombre_proy, "avance",
+                f"Se registró un gasto de <strong>₡{float(monto_num):,.0f}</strong> en la partida <strong>{html.escape(partida_nombre or '')}</strong>.")
+    except Exception as e:
+        print(f"[GASTOS] Error notificación: {e}")
+
+
+@app.route("/api/gastos/revisar", methods=["POST"])
+def revisar_gasto():
+    """Aprueba o rechaza un gasto manual pendiente. Solo admin principal; exige razón y queda en el historial."""
+    data = request.json or {}
+    gasto_id = data.get("id")
+    accion = data.get("accion")
+    if not es_admin_principal():
+        return jsonify({"error": "No autorizado"}), 401
+    codigo = proyecto_codigo_de("gastos_manuales", gasto_id)
+    if not codigo:
+        return jsonify({"ok": False, "msg": "Gasto no encontrado"}), 404
+    if accion not in ("aprobar", "rechazar"):
+        return jsonify({"ok": False, "msg": "Acción inválida"}), 400
+    razon = leer_razon(data)
+    if not razon:
+        return jsonify({"ok": False, "msg": f"Debe indicar la razón para {accion} el gasto"}), 400
+    nuevo_estado = "aprobado" if accion == "aprobar" else "rechazado"
+
+    try:
+        conn = get_db()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT estado, descripcion, monto, partida_codigo, partida_nombre, registrado_por
+            FROM gastos_manuales WHERE id = %s FOR UPDATE
+        """, (gasto_id,))
+        g = cur.fetchone()
+        estado_actual = (g["estado"] or "aprobado") if g else None
+        if not g or estado_actual == nuevo_estado:
+            cur.close(); conn.close()
+            return jsonify({"ok": False, "msg": f"El gasto ya está {estado_actual}" if g else "Gasto no encontrado"}), 400
+        cur.execute("""
+            UPDATE gastos_manuales SET estado = %s, revisado_por = %s, revisado_en = NOW() WHERE id = %s
+        """, (nuevo_estado, usuario_actual(), gasto_id))
+        registrar_auditoria(cur, codigo, "gastos", gasto_id,
+                            "aprobacion" if accion == "aprobar" else "rechazo", razon,
+                            [f"Gasto #{gasto_id}: '{(g['descripcion'] or '')[:120]}' ₡{float(g['monto']):,.0f} en partida {g['partida_codigo']} {g['partida_nombre'] or ''}",
+                             f"Registrado por: {g['registrado_por'] or '—'}",
+                             f"Estado: {estado_actual} → {nuevo_estado}"])
+        conn.commit()
+        cur.close(); conn.close()
+    except Exception as e:
+        return error_db(f"revisar gasto {gasto_id}", e, msg="No se pudo guardar la revisión en la base de datos. Intentá de nuevo.")
+
+    if nuevo_estado == "aprobado":
+        notificar_gasto_cliente(codigo, g["monto"], g["partida_nombre"])
+    return jsonify({"ok": True, "estado": nuevo_estado})
+
 
 @app.route("/api/gastos/eliminar/<int:gasto_id>", methods=["DELETE"])
 def eliminar_gasto(gasto_id):
-    """Elimina un gasto manual (nunca residentes)."""
-    if not puede_borrar(proyecto_de_registro("gastos_manuales", gasto_id), "gastos_manuales"):
+    """Elimina un gasto manual (nunca residentes). Exige razón y queda en el historial."""
+    codigo = proyecto_codigo_de("gastos_manuales", gasto_id)
+    if not puede_borrar(codigo, "gastos_manuales"):
         return no_autorizado()
+    razon = leer_razon(request.get_json(silent=True) or {})
+    if not razon:
+        return jsonify({"ok": False, "msg": "Debe indicar la razón para eliminar el gasto"}), 400
     try:
         conn = get_db()
-        cur = conn.cursor()
-        cur.execute("DELETE FROM gastos_manuales WHERE id = %s RETURNING comprobante_key", (gasto_id,))
-        row = cur.fetchone()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            DELETE FROM gastos_manuales WHERE id = %s
+            RETURNING fecha, descripcion, monto, partida_codigo, partida_nombre, estado, comprobante_key
+        """, (gasto_id,))
+        g = cur.fetchone()
+        if not g:
+            cur.close(); conn.close()
+            return jsonify({"ok": False, "msg": "El registro ya no existe (no se borró nada)."}), 404
+        registrar_auditoria(cur, codigo, "gastos", gasto_id, "eliminacion", razon,
+                            [f"Eliminado gasto #{gasto_id} del {_fecha_str(g['fecha'])}: '{(g['descripcion'] or '')[:120]}' ₡{float(g['monto']):,.0f} en partida {g['partida_codigo']} {g['partida_nombre'] or ''} (estado {g['estado'] or 'aprobado'})"])
+        row = (g["comprobante_key"],)
         conn.commit()
         cur.close(); conn.close()
         if not row:
@@ -2279,7 +2572,7 @@ def get_gastos_totales(codigo):
         cur.execute("""
             SELECT partida_codigo, SUM(monto) as total
             FROM gastos_manuales
-            WHERE proyecto_codigo = %s
+            WHERE proyecto_codigo = %s AND COALESCE(estado, 'aprobado') = 'aprobado'
             GROUP BY partida_codigo
         """, (codigo,))
         rows = cur.fetchall()
@@ -2341,7 +2634,7 @@ def get_informe_data(codigo_proyecto):
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute("""
             SELECT partida_codigo, SUM(monto) as total
-            FROM gastos_manuales WHERE proyecto_codigo = %s
+            FROM gastos_manuales WHERE proyecto_codigo = %s AND COALESCE(estado, 'aprobado') = 'aprobado'
             GROUP BY partida_codigo
         """, (codigo_proyecto,))
         gastos_manuales = {r["partida_codigo"]: float(r["total"]) for r in cur.fetchall()}
@@ -3286,7 +3579,7 @@ def get_flujo_caja(codigo):
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute("""
             SELECT fecha, monto FROM gastos_manuales
-            WHERE proyecto_codigo = %s ORDER BY fecha
+            WHERE proyecto_codigo = %s AND COALESCE(estado, 'aprobado') = 'aprobado' ORDER BY fecha
         """, (codigo,))
         gastos_manuales_raw = [dict(r) for r in cur.fetchall()]
         cur.close(); conn.close()
