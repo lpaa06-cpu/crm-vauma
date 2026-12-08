@@ -3,15 +3,26 @@ import xmlrpc.client
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from datetime import datetime, date
-import io, os, json, re, base64, hashlib
+import io, os, json, re, base64, hashlib, hmac, secrets, time, html
 import pandas as pd
+from werkzeug.security import generate_password_hash, check_password_hash
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from urllib.parse import urlparse
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "vauma-maquinaria-2026-secreto")
-app.config['MAX_CONTENT_LENGTH'] = 200 * 1024 * 1024  # 200MB
+_secret = os.environ.get("SECRET_KEY", "")
+if not _secret or _secret in ("vauma-maquinaria-2026-secreto", "constructora-2026-secreto", "cambia-esto-por-algo-aleatorio"):
+    # Sin SECRET_KEY propia cualquiera podría falsificar cookies de sesión.
+    # Se usa una clave aleatoria (las sesiones se pierden al reiniciar): configure SECRET_KEY en Railway.
+    print("[SEGURIDAD] SECRET_KEY no configurada — usando una clave aleatoria temporal")
+    _secret = secrets.token_hex(32)
+app.secret_key = _secret
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "1") == "1",
+)
 app.config['MAX_CONTENT_LENGTH'] = 200 * 1024 * 1024  # 200MB máximo
 
 class DateEncoder(json.JSONEncoder):
@@ -26,12 +37,14 @@ ODOO_URL = ""
 ODOO_DB = ""
 ODOO_USER = ""
 ODOO_PASS = ""
-ADMINS = {
-    os.environ.get("ADMIN_USER_1", "Luis.Alfaro"):  os.environ.get("ADMIN_PASS_1", "Alfaro2026"),
-    os.environ.get("ADMIN_USER_2", "Cristhian.Lobo"): os.environ.get("ADMIN_PASS_2", "Lobo2026"),
-}
-ADMIN_USER = os.environ.get("ADMIN_USER_1", "Luis.Alfaro")
-ADMIN_PASS = os.environ.get("ADMIN_PASS_1", "Alfaro2026")
+# Admins principales: SOLO por variables de entorno en Railway
+# (ADMIN_USER_1/ADMIN_PASS_1, ADMIN_USER_2/ADMIN_PASS_2, … o ADMIN_USER/ADMIN_PASS).
+# Ya no hay contraseñas por defecto escritas en el código.
+ADMIN_USER = os.environ.get("ADMIN_USER", "")
+ADMIN_PASS = os.environ.get("ADMIN_PASS", "")
+# Mientras no se le asigne clave a cada proyecto, el cliente puede seguir entrando solo con el código.
+# Poner CLIENTE_REQUIERE_CLAVE=1 en Railway cuando todos los proyectos tengan clave.
+CLIENTE_REQUIERE_CLAVE = os.environ.get("CLIENTE_REQUIERE_CLAVE", "0") == "1"
 
 # ── Proyectos base (siempre disponibles) ──────────────
 PROYECTOS_BASE = {}
@@ -66,10 +79,39 @@ def get_db():
     )
 
 def hash_password(password):
-    return hashlib.sha256(password.encode()).hexdigest()
+    return generate_password_hash(password)
+
+def es_hash_legacy(hashed):
+    """Hashes viejos: SHA-256 sin sal (64 caracteres hex)."""
+    return bool(hashed) and bool(re.fullmatch(r"[0-9a-f]{64}", hashed))
 
 def verificar_password(password, hashed):
-    return hash_password(password) == hashed
+    if not hashed:
+        return False
+    if es_hash_legacy(hashed):
+        return hmac.compare_digest(hashlib.sha256(password.encode()).hexdigest(), hashed)
+    try:
+        return check_password_hash(hashed, password)
+    except Exception:
+        return False
+
+# ── Límite de intentos de login (en memoria; la app corre con 1 worker) ──
+_intentos_login = {}
+MAX_INTENTOS_LOGIN = 10
+VENTANA_LOGIN_SEG = 15 * 60
+
+def _ip_cliente():
+    fwd = request.headers.get("X-Forwarded-For", "")
+    return (fwd.split(",")[0].strip() if fwd else request.remote_addr) or "?"
+
+def login_bloqueado():
+    ahora = time.time()
+    lista = [t for t in _intentos_login.get(_ip_cliente(), []) if ahora - t < VENTANA_LOGIN_SEG]
+    _intentos_login[_ip_cliente()] = lista
+    return len(lista) >= MAX_INTENTOS_LOGIN
+
+def registrar_fallo_login():
+    _intentos_login.setdefault(_ip_cliente(), []).append(time.time())
 
 MODULOS_DISPONIBLES = [
     "control_financiero","control_obra","cronograma","fotos_bitacora",
@@ -81,6 +123,68 @@ MODULOS_POR_ROL = {
     "administrativo": ["control_financiero","control_obra","cronograma","fotos_bitacora","gastos_manuales","informes_pdf"],
     "residente": ["cronograma","fotos_bitacora"]
 }
+
+def es_admin_principal():
+    return bool(session.get("admin")) and session.get("rol") == "admin_principal"
+
+# ── Permisos ──────────────────────────────────────────
+def es_cliente():
+    return session.get("tipo") == "cliente"
+
+def es_staff():
+    """Usuario interno (admin principal, administrativo o residente)."""
+    return session.get("tipo") == "admin" and bool(session.get("admin"))
+
+def es_residente():
+    return es_staff() and session.get("rol") == "residente"
+
+def tiene_modulo(modulo):
+    """Verifica si el usuario interno actual tiene acceso a un módulo."""
+    if es_admin_principal():
+        return True
+    if not es_staff():
+        return False
+    return modulo in (session.get("modulos") or [])
+
+def puede_ver_proyecto(codigo):
+    """Cliente: solo su proyecto. Staff: los asignados (lista vacía = todos). Admin principal: todos."""
+    codigo = (codigo or "").strip().upper()
+    if not codigo:
+        return False
+    if es_admin_principal():
+        return True
+    if es_cliente():
+        return (session.get("codigo") or "").upper() == codigo
+    if es_staff():
+        asignados = [str(c).upper() for c in (session.get("proyectos_asignados") or [])]
+        return not asignados or codigo in asignados
+    return False
+
+def puede_editar(codigo, modulo):
+    """Acciones de escritura: nunca clientes; staff con el módulo y acceso al proyecto."""
+    return es_staff() and puede_ver_proyecto(codigo) and tiene_modulo(modulo)
+
+def puede_borrar(codigo, modulo):
+    """Borrar registros: como editar, pero los residentes nunca borran."""
+    return puede_editar(codigo, modulo) and not es_residente()
+
+def no_autorizado():
+    return jsonify({"ok": False, "error": "No autorizado", "msg": "No autorizado"}), 403
+
+def proyecto_de_registro(tabla, registro_id):
+    """Devuelve el código de proyecto de un registro (fotos, bitácora, gastos, cronograma)."""
+    if tabla not in ("fotos_obra", "bitacora", "gastos_manuales", "cronograma"):
+        raise ValueError("tabla no permitida")
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute(f"SELECT proyecto_codigo FROM {tabla} WHERE id = %s", (registro_id,))
+        row = cur.fetchone()
+        cur.close(); conn.close()
+        return row[0] if row else None
+    except Exception as e:
+        print(f"[PERMISOS] Error buscando proyecto de {tabla}#{registro_id}: {e}")
+        return None
 
 def init_db():
     """Crea tablas si no existen."""
@@ -183,6 +287,8 @@ def init_db():
                 creado_en TIMESTAMP DEFAULT NOW()
             )
         """)
+        # Clave de acceso del cliente (hash). Vacía = proyecto sin clave asignada todavía.
+        cur.execute("ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS clave_cliente_hash TEXT DEFAULT ''")
         conn.commit()
         cur.close()
         conn.close()
@@ -226,8 +332,7 @@ def save_proyecto_db(codigo, nombre, cliente, partidas, email_cliente="", telefo
             INSERT INTO proyectos (codigo, nombre, cliente, partidas, email_cliente, telefono_cliente)
             VALUES (%s, %s, %s, %s, %s, %s)
             ON CONFLICT (codigo) DO UPDATE
-            SET nombre=EXCLUDED.nombre, cliente=EXCLUDED.cliente, partidas=EXCLUDED.partidas,
-                email_cliente=EXCLUDED.email_cliente, telefono_cliente=EXCLUDED.telefono_cliente
+            SET nombre=EXCLUDED.nombre, cliente=EXCLUDED.cliente, partidas=EXCLUDED.partidas
         """, (codigo, nombre, cliente, json.dumps(partidas), email_cliente, telefono_cliente))
         conn.commit()
         cur.close(); conn.close()
@@ -608,27 +713,49 @@ def leer_excel_presupuesto(file_bytes, extension):
 def index():
     return render_template("index.html")
 
+def get_clave_cliente_hash(codigo):
+    """Hash de la clave del cliente para un proyecto ('' si no tiene)."""
+    if not DATABASE_URL:
+        return ""
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT clave_cliente_hash FROM proyectos WHERE codigo = %s", (codigo,))
+        row = cur.fetchone()
+        cur.close(); conn.close()
+        return (row[0] or "") if row else ""
+    except Exception as e:
+        print(f"[LOGIN] Error leyendo clave de cliente: {e}")
+        return ""
+
+def admins_principales():
+    """Admins definidos por variables de entorno (ADMIN_USER/ADMIN_PASS y ADMIN_USER_n/ADMIN_PASS_n)."""
+    admins = {}
+    if ADMIN_USER and ADMIN_PASS and ADMIN_PASS != "TU_ADMIN_PASS":
+        admins[ADMIN_USER] = ADMIN_PASS
+    for k, v in os.environ.items():
+        if k.startswith("ADMIN_USER_"):
+            pw = os.environ.get(f"ADMIN_PASS_{k[len('ADMIN_USER_'):]}", "")
+            if v and pw:
+                admins[v] = pw
+    return admins
+
 @app.route("/login", methods=["POST"])
 def login():
-    data     = request.json
-    usuario  = data.get("usuario","").strip()
-    password = data.get("password","").strip()
-    codigo   = data.get("codigo","").strip().upper()
+    if login_bloqueado():
+        return jsonify({"ok": False, "msg": "Demasiados intentos. Esperá 15 minutos."}), 429
+
+    data     = request.json or {}
+    usuario  = (data.get("usuario") or "").strip()
+    password = (data.get("password") or "").strip()
+    codigo   = (data.get("codigo") or "").strip().upper()
+    clave    = (data.get("clave") or "").strip()
 
     if usuario and password:
-        # 1. Verificar admins principales (hardcodeados en Railway)
-        admins_principales = {
-            os.environ.get("ADMIN_USER", ADMIN_USER): os.environ.get("ADMIN_PASS", ADMIN_PASS)
-        }
-        # Soporte multi-admin (VAUMA y futuros)
-        for k, v in os.environ.items():
-            if k.startswith("ADMIN_USER_"):
-                idx = k.replace("ADMIN_USER_","")
-                pass_key = f"ADMIN_PASS_{idx}"
-                if pass_key in os.environ:
-                    admins_principales[v] = os.environ[pass_key]
-
-        if usuario in admins_principales and admins_principales[usuario] == password:
+        session.clear()
+        # 1. Admins principales (variables de entorno en Railway)
+        admins = admins_principales()
+        if usuario in admins and hmac.compare_digest(admins[usuario].encode(), password.encode()):
             session["tipo"] = "admin"
             session["admin"] = True
             session["rol"] = "admin_principal"
@@ -637,7 +764,7 @@ def login():
             return jsonify({"ok": True, "admin": True, "rol": "admin_principal",
                            "modulos": MODULOS_DISPONIBLES})
 
-        # 2. Verificar usuarios en base de datos
+        # 2. Usuarios en base de datos
         try:
             conn = get_db()
             cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -646,10 +773,15 @@ def login():
                 FROM usuarios WHERE usuario = %s AND activo = TRUE
             """, (usuario,))
             user = cur.fetchone()
-            cur.close(); conn.close()
 
             if user and verificar_password(password, user["password_hash"]):
                 user = dict(user)
+                # Migrar hashes SHA-256 viejos a un hash seguro
+                if es_hash_legacy(user["password_hash"]):
+                    cur.execute("UPDATE usuarios SET password_hash = %s WHERE id = %s",
+                                (hash_password(password), user["id"]))
+                    conn.commit()
+                cur.close(); conn.close()
                 session["tipo"] = "admin"
                 session["admin"] = True
                 session["rol"] = user["rol"]
@@ -658,23 +790,33 @@ def login():
                 modulos = user["modulos"] if isinstance(user["modulos"], list) else json.loads(user["modulos"] or "[]")
                 proyectos = user["proyectos_asignados"] if isinstance(user["proyectos_asignados"], list) else json.loads(user["proyectos_asignados"] or "[]")
                 session["modulos"] = modulos
-                session["proyectos_asignados"] = proyectos
+                session["proyectos_asignados"] = [str(c).upper() for c in proyectos]
                 return jsonify({"ok": True, "admin": True, "rol": user["rol"],
                                "modulos": modulos, "proyectos_asignados": proyectos,
                                "nombre": user["nombre"]})
+            cur.close(); conn.close()
         except Exception as e:
             print(f"[LOGIN] Error BD: {e}")
 
+        registrar_fallo_login()
         return jsonify({"ok": False, "msg": "Usuario o contraseña incorrectos"}), 401
 
-    # Login de cliente por código de proyecto
+    # Login de cliente: código de proyecto + clave
     proyectos = get_proyectos()
     if codigo in proyectos:
-        session["tipo"] = "cliente"; session["codigo"] = codigo; session["admin"] = False
-        return jsonify({"ok": True, "admin": False,
-                        "nombre": proyectos[codigo]["nombre"],
-                        "cliente": proyectos[codigo]["cliente"]})
-    return jsonify({"ok": False, "msg": "Código inválido"}), 401
+        clave_hash = get_clave_cliente_hash(codigo)
+        if clave_hash:
+            acceso = bool(clave) and verificar_password(clave, clave_hash)
+        else:
+            acceso = not CLIENTE_REQUIERE_CLAVE
+        if acceso:
+            session.clear()
+            session["tipo"] = "cliente"; session["codigo"] = codigo; session["admin"] = False
+            return jsonify({"ok": True, "admin": False,
+                            "nombre": proyectos[codigo]["nombre"],
+                            "cliente": proyectos[codigo]["cliente"]})
+    registrar_fallo_login()
+    return jsonify({"ok": False, "msg": "Código o clave inválidos"}), 401
 
 @app.route("/logout")
 def logout():
@@ -686,17 +828,7 @@ def api_proyectos():
         return jsonify({"error": "No autorizado"}), 401
     proyectos = get_proyectos()
 
-    if session.get("admin"):
-        if session.get("rol") == "admin_principal":
-            codigos = list(proyectos.keys())
-        else:
-            asignados = session.get("proyectos_asignados", [])
-            if asignados:
-                codigos = [c for c in asignados if c in proyectos]
-            else:
-                codigos = list(proyectos.keys())
-    else:
-        codigos = [session.get("codigo")]
+    codigos = [c for c in proyectos.keys() if puede_ver_proyecto(c)]
 
     resultado = []
     for cod in codigos:
@@ -762,9 +894,10 @@ def api_proyectos():
 @app.route("/api/excel/<codigo_proyecto>")
 def descargar_excel(codigo_proyecto):
     if "tipo" not in session: return "No autorizado", 401
+    codigo_proyecto = codigo_proyecto.strip().upper()
+    if not puede_ver_proyecto(codigo_proyecto):
+        return "No autorizado", 403
     proyectos = get_proyectos()
-    if not session.get("admin") and session.get("codigo") != codigo_proyecto:
-        return "No autorizado", 401
     if codigo_proyecto not in proyectos: return "Proyecto no encontrado", 404
     p = proyectos[codigo_proyecto]
     try:
@@ -782,8 +915,8 @@ def descargar_excel(codigo_proyecto):
 @app.route("/api/admin/parsear-excel", methods=["POST"])
 def parsear_excel():
     """Lee un Excel subido y retorna las partidas detectadas."""
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
+    if not tiene_modulo("crear_proyectos"):
+        return no_autorizado()
     if "archivo" not in request.files:
         return jsonify({"error": "No se recibió archivo"}), 400
     archivo = request.files["archivo"]
@@ -795,8 +928,8 @@ def parsear_excel():
 @app.route("/api/admin/crear-proyecto", methods=["POST"])
 def crear_proyecto():
     """Crea un proyecto nuevo en DB y en Odoo."""
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
+    if not tiene_modulo("crear_proyectos"):
+        return no_autorizado()
     data = request.json
     codigo  = data.get("codigo","").strip().upper()
     nombre  = data.get("nombre","").strip()
@@ -946,62 +1079,130 @@ def historial_partidas(codigo):
 
 @app.route("/api/admin/proyectos-lista")
 def lista_proyectos():
-    """Lista todos los proyectos para el panel admin."""
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
+    """Lista los proyectos visibles para el usuario interno."""
+    if not es_staff():
+        return no_autorizado()
     proyectos = get_proyectos()
+    sin_clave = proyectos_sin_clave_cliente()
     result = []
     for cod, p in proyectos.items():
+        if not puede_ver_proyecto(cod):
+            continue
         total = sum(m for _,_,m in p["partidas"])
         # Un proyecto es dinámico si NO está en PROYECTOS_BASE
         es_dinamico = cod not in PROYECTOS_BASE
         result.append({"codigo": cod, "nombre": p["nombre"],
                        "cliente": p["cliente"], "total": total,
                        "partidas": len(p["partidas"]),
-                       "dinamico": es_dinamico})
+                       "dinamico": es_dinamico,
+                       "sin_clave_cliente": cod in sin_clave})
     return jsonify(result)
 
 @app.route("/api/admin/actualizar-contacto", methods=["POST"])
 def actualizar_contacto():
-    """Actualiza email y teléfono del cliente de cualquier proyecto (base o dinámico)."""
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
-
-    data = request.json
-    codigo = data.get("codigo", "").upper()
-    email = data.get("email_cliente", "").strip()
-    telefono = data.get("telefono_cliente", "").strip()
-
+    """Actualiza email y/o teléfono del cliente de cualquier proyecto (base o dinámico)."""
+    data = request.json or {}
+    codigo = (data.get("codigo") or "").strip().upper()
     if not codigo:
         return jsonify({"ok": False, "msg": "Falta código"}), 400
+    if not es_staff() or es_residente() or not puede_ver_proyecto(codigo):
+        return no_autorizado()
+    proyectos = get_proyectos()
+    if codigo not in proyectos:
+        return jsonify({"ok": False, "msg": "Proyecto no encontrado"}), 404
+    if not upsert_proyecto_base(codigo, proyectos[codigo]):
+        return jsonify({"ok": False, "msg": "No se pudo guardar en la base de datos"}), 500
 
+    sets, params = [], []
+    if "email_cliente" in data:
+        sets.append("email_cliente = %s"); params.append((data.get("email_cliente") or "").strip())
+    if "telefono_cliente" in data:
+        sets.append("telefono_cliente = %s"); params.append((data.get("telefono_cliente") or "").strip())
+    if not sets:
+        return jsonify({"ok": False, "msg": "Sin cambios"}), 400
     try:
         conn = get_db()
         cur = conn.cursor()
-        # Upsert — funciona para proyectos base y dinámicos
-        cur.execute("""
-            INSERT INTO proyectos (codigo, nombre, cliente, partidas, email_cliente, telefono_cliente)
-            VALUES (%s, %s, %s, %s::jsonb, %s, %s)
-            ON CONFLICT (codigo) DO UPDATE
-            SET email_cliente = EXCLUDED.email_cliente,
-                telefono_cliente = EXCLUDED.telefono_cliente
-        """, (codigo,
-              get_proyectos().get(codigo, {}).get("nombre", codigo),
-              get_proyectos().get(codigo, {}).get("cliente", ""),
-              json.dumps(get_proyectos().get(codigo, {}).get("partidas", [])),
-              email, telefono))
+        cur.execute(f"UPDATE proyectos SET {', '.join(sets)} WHERE codigo = %s", params + [codigo])
         conn.commit()
         cur.close(); conn.close()
         return jsonify({"ok": True})
     except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return jsonify({"ok": False, "msg": str(e)[:200]}), 500
+
+
+def upsert_proyecto_base(codigo, p):
+    """Asegura que el proyecto tenga fila en la tabla proyectos (los proyectos base viven en código)."""
+    if not DATABASE_URL:
+        return False
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO proyectos (codigo, nombre, cliente, partidas)
+            VALUES (%s, %s, %s, %s::jsonb)
+            ON CONFLICT (codigo) DO NOTHING
+        """, (codigo, p.get("nombre", codigo), p.get("cliente", ""), json.dumps(p.get("partidas", []))))
+        conn.commit()
+        cur.close(); conn.close()
+        return True
+    except Exception as e:
+        print(f"[DB] Error upsert proyecto {codigo}: {e}")
+        return False
+
+
+def proyectos_sin_clave_cliente():
+    """Códigos de proyecto cuyo cliente todavía entra sin clave."""
+    proyectos = get_proyectos()
+    con_clave = set()
+    if DATABASE_URL:
+        try:
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute("SELECT codigo FROM proyectos WHERE COALESCE(clave_cliente_hash, '') <> ''")
+            con_clave = {r[0] for r in cur.fetchall()}
+            cur.close(); conn.close()
+        except Exception as e:
+            print(f"[DB] Error leyendo claves de cliente: {e}")
+    return {c for c in proyectos if c not in con_clave}
+
+
+@app.route("/api/admin/clave-cliente", methods=["POST"])
+def asignar_clave_cliente():
+    """Asigna o cambia la clave con la que el cliente entra a su proyecto. Si no se envía clave, se genera una."""
+    if not tiene_modulo("crear_proyectos"):
+        return no_autorizado()
+    data = request.json or {}
+    codigo = (data.get("codigo") or "").strip().upper()
+    proyectos = get_proyectos()
+    if codigo not in proyectos:
+        return jsonify({"ok": False, "msg": "Proyecto no encontrado"}), 404
+    clave = (data.get("clave") or "").strip()
+    if not clave:
+        clave = "-".join(secrets.token_hex(2).upper() for _ in range(3))  # ej. 4F2A-91C0-7B3D
+    if len(clave) < 6:
+        return jsonify({"ok": False, "msg": "La clave debe tener al menos 6 caracteres"}), 400
+    if not upsert_proyecto_base(codigo, proyectos[codigo]):
+        return jsonify({"ok": False, "msg": "No se pudo guardar en la base de datos"}), 500
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("UPDATE proyectos SET clave_cliente_hash = %s WHERE codigo = %s",
+                    (hash_password(clave), codigo))
+        conn.commit()
+        cur.close(); conn.close()
+    except Exception as e:
+        return jsonify({"ok": False, "msg": str(e)[:200]}), 500
+    # La clave solo se muestra una vez: se guarda únicamente su hash.
+    return jsonify({"ok": True, "codigo": codigo, "clave": clave})
 
 
 @app.route("/api/admin/eliminar-proyecto/<codigo>", methods=["DELETE"])
 def eliminar_proyecto(codigo):
-    """Elimina un proyecto dinámico y todos sus datos relacionados."""
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
+    """Elimina un proyecto dinámico y todos sus datos relacionados. Solo admin principal."""
+    if not es_admin_principal():
+        return no_autorizado()
+    codigo = codigo.strip().upper()
     if codigo in PROYECTOS_BASE:
         return jsonify({"ok": False, "msg": "No se pueden eliminar proyectos base"}), 400
     try:
@@ -1024,8 +1225,9 @@ def eliminar_proyecto(codigo):
 
 @app.route("/api/admin/limpiar-proyecto/<codigo>", methods=["DELETE"])
 def limpiar_proyecto(codigo):
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
+    """Endpoint de compatibilidad — la limpieza ya la hace eliminar_proyecto."""
+    if not es_admin_principal():
+        return no_autorizado()
     return jsonify({"ok": True})
 
 if __name__ == "__main__":
@@ -1040,8 +1242,8 @@ import json as json_lib
 @app.route("/api/admin/parsear-con-claude", methods=["POST"])
 def parsear_con_claude():
     """Usa Claude API para interpretar un Excel de presupuesto."""
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
+    if not tiene_modulo("crear_proyectos"):
+        return no_autorizado()
     if "archivo" not in request.files:
         return jsonify({"error": "No se recibió archivo"}), 400
 
@@ -1150,8 +1352,8 @@ def generar_desde_planos():
     y devuelve un presupuesto detallado (estilo Casa Itaca: M.O. + Materiales
     separados por actividad) más el resumen agrupado por capítulo.
     """
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
+    if not tiene_modulo("desde_planos"):
+        return no_autorizado()
 
     archivos = request.files.getlist("planos")
     if not archivos or len(archivos) == 0:
@@ -1341,8 +1543,8 @@ Devuelve ÚNICAMENTE un JSON válido sin texto adicional ni backticks, con esta 
 @app.route("/api/admin/descargar-presupuesto-planos", methods=["POST"])
 def descargar_presupuesto_planos():
     """Genera el Excel detallado (estilo Casa Itaca) a partir del JSON de detalle."""
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
+    if not tiene_modulo("desde_planos"):
+        return no_autorizado()
 
     data = request.json
     detalle = data.get("detalle", [])
@@ -1375,6 +1577,9 @@ def generar_cronograma():
 
     if not codigo or not fecha_inicio:
         return jsonify({"ok": False, "msg": "Falta código o fecha de inicio"}), 400
+    # Regenerar borra el cronograma y su avance: solo staff con el módulo, nunca residentes ni clientes
+    if not puede_borrar(codigo, "cronograma"):
+        return no_autorizado()
 
     proyectos = get_proyectos()
     if codigo not in proyectos:
@@ -1491,8 +1696,9 @@ Devolvé ÚNICAMENTE JSON válido sin backticks:
 @app.route("/api/cronograma/<codigo>")
 def get_cronograma(codigo):
     """Lee el cronograma actual de un proyecto."""
-    if "tipo" not in session:
-        return jsonify({"error": "No autorizado"}), 401
+    codigo = codigo.strip().upper()
+    if not puede_ver_proyecto(codigo):
+        return no_autorizado()
     try:
         conn = get_db()
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -1515,8 +1721,10 @@ def actualizar_cronograma():
     if "tipo" not in session:
         return jsonify({"error": "No autorizado"}), 401
 
-    data = request.json
+    data = request.json or {}
     cap_id = data.get("id")
+    if not puede_editar(proyecto_de_registro("cronograma", cap_id), "cronograma"):
+        return no_autorizado()
     pct = data.get("pct_avance")
     estado = data.get("estado")
     fecha_inicio_real = data.get("fecha_inicio_real")
@@ -1546,7 +1754,7 @@ def actualizar_cronograma():
                 proyectos = get_proyectos()
                 nombre_proy = proyectos.get(codigo_proy, {}).get("nombre", codigo_proy)
                 enviar_notificacion_email(email, nombre_cli, nombre_proy, "avance",
-                    f"Se actualizó el avance del capítulo <strong>{capitulo}</strong> a <strong>{pct}%</strong>.")
+                    f"Se actualizó el avance del capítulo <strong>{html.escape(capitulo or '')}</strong> a <strong>{html.escape(str(pct))}%</strong>.")
 
         return jsonify({"ok": True})
     except Exception as e:
@@ -1556,8 +1764,9 @@ def actualizar_cronograma():
 @app.route("/api/bitacora/<codigo>")
 def get_bitacora(codigo):
     """Lee entradas de bitácora de un proyecto."""
-    if "tipo" not in session:
-        return jsonify({"error": "No autorizado"}), 401
+    codigo = codigo.strip().upper()
+    if not puede_ver_proyecto(codigo):
+        return no_autorizado()
     try:
         conn = get_db()
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -1588,6 +1797,8 @@ def agregar_bitacora():
 
     if not codigo or not contenido:
         return jsonify({"ok": False, "msg": "Faltan datos"}), 400
+    if not puede_editar(codigo, "fotos_bitacora"):
+        return no_autorizado()
     try:
         conn = get_db()
         cur = conn.cursor()
@@ -1604,7 +1815,7 @@ def agregar_bitacora():
         if email:
             proyectos = get_proyectos()
             nombre_proy = proyectos.get(codigo, {}).get("nombre", codigo)
-            detalle = f"<strong>{titulo}</strong><br>{contenido[:200]}{'...' if len(contenido)>200 else ''}"
+            detalle = f"<strong>{html.escape(titulo)}</strong><br>{html.escape(contenido[:200])}{'...' if len(contenido)>200 else ''}"
             enviar_notificacion_email(email, nombre_cli, nombre_proy, "bitacora", detalle)
 
         return jsonify({"ok": True, "id": new_id})
@@ -1614,10 +1825,11 @@ def agregar_bitacora():
 
 @app.route("/api/fotos/<codigo>")
 def get_fotos(codigo):
-    """Lee fotos de obra de un proyecto."""
-    if "tipo" not in session:
-        return jsonify({"error": "No autorizado"}), 401
-    solo_aprobadas = request.args.get("aprobadas", "false") == "true"
+    """Lee fotos de obra de un proyecto. El cliente solo ve las aprobadas."""
+    codigo = codigo.strip().upper()
+    if not puede_ver_proyecto(codigo):
+        return no_autorizado()
+    solo_aprobadas = request.args.get("aprobadas", "false") == "true" or es_cliente()
     try:
         conn = get_db()
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -1637,14 +1849,16 @@ def get_fotos(codigo):
 def get_foto_imagen(foto_id):
     """Devuelve la imagen base64 de una foto específica."""
     if "tipo" not in session:
-        return jsonify({"error": "No autorizado"}), 401
+        return no_autorizado()
     try:
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("SELECT imagen_b64 FROM fotos_obra WHERE id = %s", (foto_id,))
+        cur.execute("SELECT imagen_b64, proyecto_codigo, aprobado FROM fotos_obra WHERE id = %s", (foto_id,))
         row = cur.fetchone()
         cur.close(); conn.close()
-        if not row or not row[0]:
+        if not row or not puede_ver_proyecto(row[1]) or (es_cliente() and not row[2]):
+            return no_autorizado()
+        if not row[0]:
             return jsonify({"error": "Sin imagen"}), 404
         return jsonify({"imagen_b64": row[0]})
     except Exception as e:
@@ -1666,6 +1880,8 @@ def subir_foto():
 
     if not archivo or not codigo:
         return jsonify({"ok": False, "msg": "Faltan datos"}), 400
+    if not puede_editar(codigo, "fotos_bitacora"):
+        return no_autorizado()
 
     file_bytes = archivo.read()
     ext = archivo.filename.rsplit(".", 1)[-1].lower()
@@ -1729,8 +1945,8 @@ El pct_avance debe ser un número entero entre 0 y 100."""
 @app.route("/api/fotos/eliminar/<int:foto_id>", methods=["DELETE"])
 def eliminar_foto(foto_id):
     """Elimina una foto de obra."""
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
+    if not puede_borrar(proyecto_de_registro("fotos_obra", foto_id), "fotos_bitacora"):
+        return no_autorizado()
     try:
         conn = get_db()
         cur = conn.cursor()
@@ -1745,8 +1961,8 @@ def eliminar_foto(foto_id):
 @app.route("/api/bitacora/eliminar/<int:entrada_id>", methods=["DELETE"])
 def eliminar_bitacora(entrada_id):
     """Elimina una entrada de bitácora."""
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
+    if not puede_borrar(proyecto_de_registro("bitacora", entrada_id), "fotos_bitacora"):
+        return no_autorizado()
     try:
         conn = get_db()
         cur = conn.cursor()
@@ -1760,12 +1976,11 @@ def eliminar_bitacora(entrada_id):
 
 @app.route("/api/fotos/aprobar", methods=["POST"])
 def aprobar_foto():
-    """Admin aprueba una foto y confirma el % de avance."""
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
-
-    data = request.json
+    """Admin aprueba una foto y confirma el % de avance (los residentes no aprueban su propio avance)."""
+    data = request.json or {}
     foto_id = data.get("id")
+    if not puede_borrar(proyecto_de_registro("fotos_obra", foto_id), "fotos_bitacora"):
+        return no_autorizado()
     pct_confirmado = data.get("pct_confirmado")
 
     try:
@@ -1803,7 +2018,7 @@ def aprobar_foto():
                     proyectos = get_proyectos()
                     nombre_proy = proyectos.get(codigo_proy, {}).get("nombre", codigo_proy)
                     enviar_notificacion_email(email, nombre_cli, nombre_proy, "foto",
-                        f"Nueva foto aprobada del capítulo <strong>{capitulo}</strong> con avance de <strong>{pct_confirmado}%</strong>.")
+                        f"Nueva foto aprobada del capítulo <strong>{html.escape(capitulo or '')}</strong> con avance de <strong>{html.escape(str(pct_confirmado))}%</strong>.")
             except Exception as e3:
                 print(f"[APROBAR] Error en notificación: {e3}")
 
@@ -1819,8 +2034,9 @@ def aprobar_foto():
 @app.route("/api/gastos/<codigo>")
 def get_gastos(codigo):
     """Lee gastos manuales de un proyecto."""
-    if "tipo" not in session:
-        return jsonify({"error": "No autorizado"}), 401
+    codigo = codigo.strip().upper()
+    if not puede_ver_proyecto(codigo):
+        return no_autorizado()
     try:
         conn = get_db()
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -1841,8 +2057,8 @@ def get_gastos(codigo):
 @app.route("/api/gastos/comprobante/<int:gasto_id>")
 def get_comprobante(gasto_id):
     """Devuelve el comprobante base64 de un gasto específico."""
-    if "tipo" not in session:
-        return jsonify({"error": "No autorizado"}), 401
+    if not puede_ver_proyecto(proyecto_de_registro("gastos_manuales", gasto_id)):
+        return no_autorizado()
     try:
         conn = get_db()
         cur = conn.cursor()
@@ -1859,8 +2075,6 @@ def get_comprobante(gasto_id):
 @app.route("/api/gastos/agregar", methods=["POST"])
 def agregar_gasto():
     """Registra un gasto manual con comprobante opcional."""
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
 
     codigo = request.form.get("codigo", "").upper()
     fecha = request.form.get("fecha", "")
@@ -1873,6 +2087,8 @@ def agregar_gasto():
 
     if not codigo or not descripcion or not partida_codigo:
         return jsonify({"ok": False, "msg": "Faltan datos obligatorios"}), 400
+    if not puede_editar(codigo, "gastos_manuales"):
+        return no_autorizado()
 
     try:
         monto_num = float(monto.replace(",","").replace("₡",""))
@@ -1910,7 +2126,7 @@ def agregar_gasto():
                 proyectos = get_proyectos()
                 nombre_proy = proyectos.get(codigo, {}).get("nombre", codigo)
                 enviar_notificacion_email(email, nombre_cli, nombre_proy, "avance",
-                    f"Se registró un gasto de <strong>₡{monto_num:,.0f}</strong> en la partida <strong>{partida_nombre}</strong>.")
+                    f"Se registró un gasto de <strong>₡{monto_num:,.0f}</strong> en la partida <strong>{html.escape(partida_nombre)}</strong>.")
         except Exception as e:
             print(f"[GASTOS] Error notificación: {e}")
 
@@ -1922,9 +2138,9 @@ def agregar_gasto():
 
 @app.route("/api/gastos/eliminar/<int:gasto_id>", methods=["DELETE"])
 def eliminar_gasto(gasto_id):
-    """Elimina un gasto manual."""
-    if not session.get("admin"):
-        return jsonify({"error": "No autorizado"}), 401
+    """Elimina un gasto manual (nunca residentes)."""
+    if not puede_borrar(proyecto_de_registro("gastos_manuales", gasto_id), "gastos_manuales"):
+        return no_autorizado()
     try:
         conn = get_db()
         cur = conn.cursor()
@@ -1939,8 +2155,9 @@ def eliminar_gasto(gasto_id):
 @app.route("/api/gastos/totales/<codigo>")
 def get_gastos_totales(codigo):
     """Devuelve el total de gastos manuales agrupado por partida."""
-    if "tipo" not in session:
-        return jsonify({"error": "No autorizado"}), 401
+    codigo = codigo.strip().upper()
+    if not puede_ver_proyecto(codigo):
+        return no_autorizado()
     try:
         conn = get_db()
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -2498,10 +2715,9 @@ def generar_pdf_informe(codigo_proyecto, tipo="completo"):
 @app.route("/api/informe/<codigo_proyecto>/<tipo>")
 def descargar_informe(codigo_proyecto, tipo):
     """Genera y descarga el informe PDF."""
-    if "tipo" not in session:
-        return "No autorizado", 401
-    if not session.get("admin") and session.get("codigo") != codigo_proyecto:
-        return "No autorizado", 401
+    codigo_proyecto = codigo_proyecto.strip().upper()
+    if not puede_ver_proyecto(codigo_proyecto):
+        return "No autorizado", 403
     if tipo not in ("financiero", "avance", "completo"):
         return "Tipo inválido", 400
 
@@ -2526,10 +2742,9 @@ def descargar_informe(codigo_proyecto, tipo):
 def exportar_mpp(codigo):
     """Exporta el cronograma como XML compatible con Microsoft Project,
     con predecesoras calculadas desde las fechas reales del cronograma del CRM."""
-    if "tipo" not in session:
-        return "No autorizado", 401
-    if not session.get("admin") and session.get("codigo") != codigo:
-        return "No autorizado", 401
+    codigo = codigo.strip().upper()
+    if not puede_ver_proyecto(codigo):
+        return "No autorizado", 403
 
     try:
         conn = get_db()
@@ -2716,16 +2931,6 @@ def exportar_mpp(codigo):
 # MÓDULO: GESTIÓN DE USUARIOS
 # ═══════════════════════════════════════════════════════════════
 
-def es_admin_principal():
-    """Verifica si el usuario actual es admin principal."""
-    return session.get("admin") and session.get("rol") == "admin_principal"
-
-def tiene_modulo(modulo):
-    """Verifica si el usuario actual tiene acceso a un módulo."""
-    if session.get("rol") == "admin_principal":
-        return True
-    modulos = session.get("modulos", [])
-    return modulo in modulos
 
 @app.route("/api/usuarios", methods=["GET"])
 def listar_usuarios():
@@ -2853,8 +3058,9 @@ def get_flujo_caja(codigo):
     
     Real: suma los gastos de Odoo + manuales por mes.
     """
-    if "tipo" not in session:
-        return jsonify({"error": "No autorizado"}), 401
+    codigo = codigo.strip().upper()
+    if not puede_ver_proyecto(codigo):
+        return no_autorizado()
 
     proyectos = get_proyectos()
     if codigo not in proyectos:
@@ -3029,8 +3235,8 @@ def get_flujo_caja(codigo):
 @app.route("/api/flujo-caja-excel/<codigo>", methods=["POST"])
 def flujo_caja_excel(codigo):
     """Genera Excel del flujo de caja."""
-    if "tipo" not in session:
-        return jsonify({"error": "No autorizado"}), 401
+    if not puede_ver_proyecto(codigo):
+        return no_autorizado()
 
     data = request.json
     nombre = data.get("nombre", codigo)

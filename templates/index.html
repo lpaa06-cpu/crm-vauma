@@ -277,6 +277,8 @@
     <div class="login-panel active" id="panel-cliente">
       <div class="field-label">Código de proyecto</div>
       <input type="text" id="codigo-input" class="codigo-field" placeholder="Ej: ITACA2026" maxlength="20" autocomplete="off" onkeydown="if(event.key==='Enter') doLogin()">
+      <div class="field-label">Clave de acceso</div>
+      <input type="password" id="clave-input" placeholder="clave que le dio VAUMA" autocomplete="current-password" onkeydown="if(event.key==='Enter') doLogin()">
       <button class="btn-primary" onclick="doLogin()">Ver mi proyecto →</button>
     </div>
     <div class="login-panel" id="panel-admin">
@@ -489,6 +491,7 @@
       <div style="display:flex;gap:8px;align-items:center">
         <select class="input-obra" id="obra-proyecto-sel" onchange="cambiarProyectoObra(this.value)" style="width:220px;font-size:12px"></select>
         <button class="btn-obra" onclick="abrirContactoCliente()" title="Email del cliente" style="padding:6px 10px">✉</button>
+        <button class="btn-obra" onclick="asignarClaveCliente()" title="Clave de acceso del cliente" style="padding:6px 10px">🔑</button>
         <button class="modal-close" onclick="cerrarModalObra()">×</button>
       </div>
     </div>
@@ -779,6 +782,8 @@ let partidasExcel=[];
 let partidasManual=[];
 
 function fmt(n){return"₡"+Math.round(n).toLocaleString("es-CR");}
+// Escapa texto escrito por usuarios antes de insertarlo como HTML
+function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 
 function switchTab(tab){
   session.tabActual=tab;
@@ -795,7 +800,7 @@ async function doLogin(){
   if(session.tabActual==="admin"){
     body={usuario:document.getElementById("admin-user").value.trim(),password:document.getElementById("admin-pass").value};
   } else {
-    body={codigo:document.getElementById("codigo-input").value.trim().toUpperCase()};
+    body={codigo:document.getElementById("codigo-input").value.trim().toUpperCase(),clave:document.getElementById("clave-input").value.trim()};
   }
   const res=await fetch("/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
   const data=await res.json();
@@ -832,7 +837,10 @@ async function doLogin(){
       document.getElementById("btn-informes-wrap").style.display="inline-flex";
     }
     cargarProyectos();
-  } else { err.style.display="block"; }
+  } else {
+    if(data.msg) err.textContent=data.msg;
+    err.style.display="block";
+  }
 }
 
 async function logout(){await fetch("/logout");location.reload();}
@@ -1029,10 +1037,10 @@ async function cargarDashObra(codigo){
                 <div class="spinner" id="fotospinner-cli-${f.id}" style="width:16px;height:16px;border-width:2px"></div>
               </div>
               <div class="cliente-foto-info">
-                <div class="cliente-foto-cap">${f.capitulo||"General"}</div>
-                <div class="cliente-foto-fecha">${fmtFechaCorta(f.fecha)}${f.autor?" · "+f.autor:""}</div>
+                <div class="cliente-foto-cap">${esc(f.capitulo||"General")}</div>
+                <div class="cliente-foto-fecha">${fmtFechaCorta(f.fecha)}${f.autor?" · "+esc(f.autor):""}</div>
                 ${f.pct_confirmado!=null?`<div style="font-size:11px;font-family:var(--mono);font-weight:700;color:var(--brand);margin-top:2px">${f.pct_confirmado}% avance</div>`:""}
-                ${f.nota?`<div class="cliente-foto-nota">${f.nota.replace("[Claude]: ","")}</div>`:""}
+                ${f.nota?`<div class="cliente-foto-nota">${esc(f.nota.replace("[Claude]: ",""))}</div>`:""}
               </div>
             </div>`).join("")}
         </div>
@@ -1078,8 +1086,8 @@ function renderPartida(pt,i){
   const pctColor=pt.pct>=100?"var(--red2)":pt.pct>=80?"var(--yellow2)":pt.gastado>0?"var(--brand)":"var(--text3)";
   const fillColor=pt.pct>=100?"#ef4444":pt.pct>=80?"#f59e0b":pt.gastado>0?"#E8A020":"#334155";
   const badge=pt.pct>=100?'<span class="badge badge-danger">⚠ EXCEDIDO</span>':pt.pct>=80?'<span class="badge badge-alerta">🟡 ALERTA</span>':pt.gastado>0?'<span class="badge badge-ok">EN CURSO</span>':'<span class="badge badge-none">SIN INICIO</span>';
-  const det=pt.detalle.length>0?`<table class="detalle-table"><tr><th>Fecha</th><th>Proveedor / Tipo</th><th>Descripción</th><th style="text-align:right">Monto</th></tr>${pt.detalle.map(d=>`<tr style="${d.es_manual?'background:rgba(232,160,32,0.06)':d.es_nota_credito?'background:rgba(239,68,68,0.06)':''}"><td>${d.fecha}</td><td>${d.es_manual?'<span style="color:var(--brand);font-size:10px">💵 '+d.proveedor+'</span>':d.es_nota_credito?'<span style="color:var(--red2);font-size:10px">↩ '+d.proveedor+'</span>':d.proveedor}</td><td>${d.descripcion}${d.comprobante_tipo?` <button onclick="verComprobante(${d.gasto_id},'${d.comprobante_tipo}')" style="background:none;border:none;color:var(--brand);cursor:pointer;font-size:10px;padding:0 4px">📎</button>`:''}</td><td style="text-align:right;font-family:var(--mono);${d.es_manual?'color:var(--brand)':d.es_nota_credito?'color:var(--red2)':''}">${d.monto<0?'-':''}${fmt(Math.abs(d.monto))}</td></tr>`).join("")}</table>`:'<div class="detalle-empty">Sin facturas registradas aún.</div>';
-  return`<div class="tabla-row" onclick="toggleDetalle(${i})"><div class="col-codigo">${pt.codigo}</div><div class="col-nombre">${pt.nombre}</div><div class="col-num" style="color:var(--text2)">${fmt(pt.presupuesto)}</div><div class="col-num" style="color:${pctColor};font-weight:${pt.gastado>0?700:400}">${pt.gastado>0?fmt(pt.gastado):"—"}</div><div class="col-num col-saldo" style="color:${pt.saldo<0?"var(--red2)":"var(--text2)"}">${fmt(pt.saldo)}</div><div class="col-pct"><div class="pct-val" style="color:${pctColor}">${pt.gastado>0?pt.pct+"%":"—"}</div><div class="pct-bar"><div class="pct-fill" style="width:${Math.min(pt.pct,100)}%;background:${fillColor}"></div></div></div><div class="col-estado">${badge}</div></div><div class="detalle-row" id="detalle-${i}">${det}</div>`;
+  const det=pt.detalle.length>0?`<table class="detalle-table"><tr><th>Fecha</th><th>Proveedor / Tipo</th><th>Descripción</th><th style="text-align:right">Monto</th></tr>${pt.detalle.map(d=>`<tr style="${d.es_manual?'background:rgba(232,160,32,0.06)':d.es_nota_credito?'background:rgba(239,68,68,0.06)':''}"><td>${d.fecha}</td><td>${d.es_manual?'<span style="color:var(--brand);font-size:10px">💵 '+esc(d.proveedor)+'</span>':d.es_nota_credito?'<span style="color:var(--red2);font-size:10px">↩ '+esc(d.proveedor)+'</span>':esc(d.proveedor)}</td><td>${esc(d.descripcion)}${d.comprobante_tipo?` <button onclick="verComprobante(${d.gasto_id},'${d.comprobante_tipo}')" style="background:none;border:none;color:var(--brand);cursor:pointer;font-size:10px;padding:0 4px">📎</button>`:''}</td><td style="text-align:right;font-family:var(--mono);${d.es_manual?'color:var(--brand)':d.es_nota_credito?'color:var(--red2)':''}">${d.monto<0?'-':''}${fmt(Math.abs(d.monto))}</td></tr>`).join("")}</table>`:'<div class="detalle-empty">Sin facturas registradas aún.</div>';
+  return`<div class="tabla-row" onclick="toggleDetalle(${i})"><div class="col-codigo">${pt.codigo}</div><div class="col-nombre">${esc(pt.nombre)}</div><div class="col-num" style="color:var(--text2)">${fmt(pt.presupuesto)}</div><div class="col-num" style="color:${pctColor};font-weight:${pt.gastado>0?700:400}">${pt.gastado>0?fmt(pt.gastado):"—"}</div><div class="col-num col-saldo" style="color:${pt.saldo<0?"var(--red2)":"var(--text2)"}">${fmt(pt.saldo)}</div><div class="col-pct"><div class="pct-val" style="color:${pctColor}">${pt.gastado>0?pt.pct+"%":"—"}</div><div class="pct-bar"><div class="pct-fill" style="width:${Math.min(pt.pct,100)}%;background:${fillColor}"></div></div></div><div class="col-estado">${badge}</div></div><div class="detalle-row" id="detalle-${i}">${det}</div>`;
 }
 
 function toggleDetalle(i){document.getElementById(`detalle-${i}`).classList.toggle("open");}
@@ -1585,7 +1593,7 @@ async function cargarFotos(){
         <div class="spinner" id="fotospinner-${f.id}" style="width:16px;height:16px;border-width:2px"></div>
       </div>
       <div class="foto-card-info">
-        <div class="foto-card-cap">${f.capitulo||"General"}</div>
+        <div class="foto-card-cap">${esc(f.capitulo||"General")}</div>
         <div class="foto-card-fecha">${fmtFechaCorta(f.fecha)}</div>
         <div class="foto-card-pct" style="color:var(--brand)">${f.pct_confirmado!=null?f.pct_confirmado:f.pct_estimado!=null?f.pct_estimado+"?":"—"}%</div>
         ${session.admin?`<button class="btn-obra" style="margin-top:4px;width:100%;font-size:10px;color:var(--red2)" onclick="event.stopPropagation();eliminarFoto(${f.id})">🗑 Eliminar</button>`:""}
@@ -1773,11 +1781,11 @@ async function cargarBitacora(){
   lista.innerHTML = entradas.map(e=>`
     <div class="bitacora-entry" id="bitentry-${e.id}">
       <div style="display:flex;justify-content:space-between;align-items:flex-start">
-        <div class="bitacora-meta">${e.fecha} · ${e.autor}${e.capitulo?` · ${e.capitulo}`:""}</div>
+        <div class="bitacora-meta">${esc(e.fecha)} · ${esc(e.autor)}${e.capitulo?` · ${esc(e.capitulo)}`:""}</div>
         ${session.admin?`<button onclick="eliminarBitacora(${e.id})" style="background:none;border:none;color:var(--text3);cursor:pointer;font-size:13px;padding:0 4px" title="Eliminar entrada">🗑</button>`:""}
       </div>
-      ${e.titulo?`<div class="bitacora-titulo">${e.titulo}</div>`:""}
-      <div class="bitacora-texto">${e.contenido}</div>
+      ${e.titulo?`<div class="bitacora-titulo">${esc(e.titulo)}</div>`:""}
+      <div class="bitacora-texto">${esc(e.contenido)}</div>
     </div>`).join("");
 }
 
@@ -1844,6 +1852,24 @@ async function guardarEmailCliente(codigo, email){
     alert(email ? `✅ Email guardado: ${email}\n\nEl cliente recibirá notificaciones automáticas cuando haya avances, fotos o entradas en bitácora.` : "Email eliminado. No se enviarán notificaciones.");
   } else {
     alert("Error: " + (data.msg||"desconocido"));
+  }
+}
+
+// ── CLAVE DE ACCESO DEL CLIENTE ───────────────────────────
+async function asignarClaveCliente(){
+  const codigo = obraProyecto;
+  if(!codigo) return;
+  const clave = prompt(`Nueva clave de acceso del cliente para ${codigo}.\n(Mínimo 6 caracteres. Dejá vacío para generar una automáticamente.)\n\nLa clave anterior deja de funcionar.`, "");
+  if(clave === null) return;
+  const res = await fetch("/api/admin/clave-cliente", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({codigo, clave: clave.trim()})
+  });
+  const data = await res.json().catch(()=>({}));
+  if(data.ok){
+    prompt(`✅ Clave guardada para ${codigo}. Copiala y enviásela al cliente (no se vuelve a mostrar):`, data.clave);
+  } else {
+    alert("Error: " + (data.msg||"No autorizado"));
   }
 }
 
@@ -2293,7 +2319,7 @@ async function cargarGastos(){
           <span style="font-size:10px;color:var(--text3)">${tipoIcon[g.tipo]||""} ${g.tipo}</span>
           ${g.comprobante_tipo?`<button onclick="verComprobante(${g.id},'${g.comprobante_tipo}')" style="background:none;border:none;color:var(--brand);cursor:pointer;font-size:11px;padding:0">📎 Ver</button>`:""}
         </div>
-        <div style="font-size:13px;color:var(--text);margin-bottom:2px">${g.descripcion}</div>
+        <div style="font-size:13px;color:var(--text);margin-bottom:2px">${esc(g.descripcion)}</div>
         <div style="font-size:14px;font-weight:700;font-family:var(--mono);color:var(--brand)">₡${parseFloat(g.monto).toLocaleString("es-CR")}</div>
       </div>
       <button onclick="eliminarGasto(${g.id})" style="background:none;border:none;color:var(--text3);cursor:pointer;font-size:14px;padding:4px" title="Eliminar">🗑</button>
