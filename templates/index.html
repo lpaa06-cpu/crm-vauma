@@ -1577,7 +1577,7 @@ async function guardarAvance(){
   if(data.ok){
     cerrarEditorAvance();
     await cargarCronograma();
-  } else { alert("Error al guardar"); }
+  } else { alert("Error al guardar: " + (data.msg||data.error||"desconocido")); }
 }
 
 // ── FOTOS ────────────────────────────────────────────────
@@ -1701,6 +1701,7 @@ async function confirmarAprobacion(){
     }
     const data = await res.json();
     if(data.ok){
+      if(data.aviso) alert("⚠️ "+data.aviso);
       document.getElementById("lb-aprobar-panel").style.display = "none";
       document.getElementById("lb-pct").textContent = pct + "%";
       cerrarLightbox();
@@ -1770,7 +1771,10 @@ async function aprobarFoto(id, pctEstimado){
   if(pct===null) return;
   const res = await fetch("/api/fotos/aprobar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id,pct_confirmado:parseInt(pct)||0})});
   const data = await res.json();
-  if(data.ok){ await cargarFotos(); await cargarCronograma(); }
+  if(data.ok){
+    if(data.aviso) alert("⚠️ "+data.aviso);
+    await cargarFotos(); await cargarCronograma();
+  } else alert("Error: " + (data.msg||data.error||"desconocido"));
 }
 
 // ── BITÁCORA ─────────────────────────────────────────────
@@ -1809,7 +1813,7 @@ async function guardarBitacora(){
     document.getElementById("bit-contenido").value="";
     document.getElementById("bit-titulo").value="";
     await cargarBitacora();
-  }
+  } else alert("No se guardó la entrada: " + (data.msg||data.error||"error desconocido"));
 }
 
 async function descargarMPP(){
