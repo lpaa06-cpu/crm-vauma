@@ -3,7 +3,9 @@ import xmlrpc.client
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from datetime import datetime, date
-import io, os, json, re, base64, hashlib
+import io, os, json, re, base64, hashlib, time, logging, threading
+import urllib.request
+from collections import deque
 import pandas as pd
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -64,6 +66,61 @@ def get_db():
         password=u.password,
         connect_timeout=5,
     )
+
+# ── Registro y alertas de errores de base de datos ──────
+# Todo error de escritura/lectura en la DB pasa por registrar_error_db():
+#  - queda en los logs de Railway con traceback (nivel ERROR, prefijo [DB-ERROR])
+#  - queda en memoria (últimos 50) para verlo en /api/admin/errores-db
+#  - si ALERTA_EMAIL está configurado, se manda un correo (máx. 1 cada ALERTA_INTERVALO_MIN)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("crm")
+ALERTA_EMAIL = os.environ.get("ALERTA_EMAIL", "").strip()
+ALERTA_INTERVALO_MIN = int(os.environ.get("ALERTA_INTERVALO_MIN", "30") or 30)
+ERRORES_DB = deque(maxlen=50)
+_ultima_alerta = {"ts": 0.0, "pendientes": 0}
+_alerta_lock = threading.Lock()
+
+def _enviar_alerta_email(asunto, cuerpo):
+    try:
+        payload = json.dumps({
+            "personalizations": [{"to": [{"email": ALERTA_EMAIL}]}],
+            "from": {"email": SENDGRID_FROM, "name": SENDGRID_FROM_NAME},
+            "subject": asunto,
+            "content": [{"type": "text/plain", "value": cuerpo}],
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.sendgrid.com/v3/mail/send", data=payload, method="POST",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {SENDGRID_API_KEY}"})
+        urllib.request.urlopen(req, timeout=15).close()
+    except Exception as e:
+        log.warning("[ALERTA] No se pudo enviar la alerta por email: %s", e)
+
+def registrar_error_db(contexto, error):
+    """Deja constancia de un error de DB (log + memoria + alerta por email con límite)."""
+    detalle = f"{type(error).__name__}: {str(error)[:300]}"
+    log.error("[DB-ERROR] %s — %s", contexto, detalle, exc_info=error)
+    ERRORES_DB.append({"fecha": datetime.now().isoformat(timespec="seconds"),
+                       "contexto": contexto, "error": detalle})
+    if not (ALERTA_EMAIL and SENDGRID_API_KEY):
+        return
+    with _alerta_lock:
+        _ultima_alerta["pendientes"] += 1
+        if time.time() - _ultima_alerta["ts"] < ALERTA_INTERVALO_MIN * 60:
+            return
+        n = _ultima_alerta["pendientes"]
+        _ultima_alerta.update(ts=time.time(), pendientes=0)
+    cuerpo = (f"El CRM ({SENDGRID_FROM_NAME}) registró {n} error(es) de base de datos desde la última alerta.\n\n"
+              f"Último: {contexto}\n{detalle}\n\n"
+              f"Ver los últimos errores en /api/admin/errores-db (admin principal) o en los logs de Railway.")
+    threading.Thread(target=_enviar_alerta_email,
+                     args=(f"⚠️ Error de base de datos en el CRM — {contexto}", cuerpo), daemon=True).start()
+
+def error_db(contexto, error, msg=None, status=500):
+    """Registra el error y devuelve la respuesta JSON de fallo para la ruta."""
+    registrar_error_db(contexto, error)
+    return jsonify({"ok": False,
+                    "msg": msg or "No se pudo guardar en la base de datos. Intentá de nuevo; si el problema sigue, avisá al administrador.",
+                    "detalle": str(error)[:200]}), status
 
 def hash_password(password):
     return hashlib.sha256(password.encode()).hexdigest()
@@ -188,7 +245,7 @@ def init_db():
         conn.close()
         print("[DB] Conectado a PostgreSQL OK")
     except Exception as e:
-        print(f"[DB] Error init: {e}")
+        registrar_error_db("init_db (crear tablas al arrancar)", e)
 
 def get_proyectos_db():
     """Lee proyectos dinámicos desde PostgreSQL."""
@@ -212,29 +269,53 @@ def get_proyectos_db():
             }
         return result
     except Exception as e:
-        print(f"[DB] Error read: {e}")
+        registrar_error_db("leer proyectos", e)
         return {}
 
-def save_proyecto_db(codigo, nombre, cliente, partidas, email_cliente="", telefono_cliente=""):
-    """Guarda un proyecto en PostgreSQL."""
+def save_proyecto_db(codigo, nombre, cliente, partidas, email_cliente="", telefono_cliente="",
+                     solo_nuevo=False, historial=None):
+    """Guarda un proyecto en PostgreSQL. Devuelve True solo si la escritura se confirmó.
+    solo_nuevo=True: no sobreescribe un proyecto existente (devuelve "existe" si ya hay uno con ese código).
+    historial=(usuario, razon, cambios): se registra en partidas_historial en la MISMA transacción,
+    así nunca queda un cambio de presupuesto sin su registro (o un registro sin el cambio)."""
     if not DATABASE_URL:
+        registrar_error_db(f"guardar proyecto {codigo}", RuntimeError("DATABASE_URL no configurada"))
         return False
+    conn = None
     try:
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("""
-            INSERT INTO proyectos (codigo, nombre, cliente, partidas, email_cliente, telefono_cliente)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            ON CONFLICT (codigo) DO UPDATE
-            SET nombre=EXCLUDED.nombre, cliente=EXCLUDED.cliente, partidas=EXCLUDED.partidas,
-                email_cliente=EXCLUDED.email_cliente, telefono_cliente=EXCLUDED.telefono_cliente
-        """, (codigo, nombre, cliente, json.dumps(partidas), email_cliente, telefono_cliente))
+        if solo_nuevo:
+            cur.execute("""
+                INSERT INTO proyectos (codigo, nombre, cliente, partidas, email_cliente, telefono_cliente)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (codigo) DO NOTHING
+            """, (codigo, nombre, cliente, json.dumps(partidas), email_cliente, telefono_cliente))
+        else:
+            cur.execute("""
+                INSERT INTO proyectos (codigo, nombre, cliente, partidas, email_cliente, telefono_cliente)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (codigo) DO UPDATE
+                SET nombre=EXCLUDED.nombre, cliente=EXCLUDED.cliente, partidas=EXCLUDED.partidas
+            """, (codigo, nombre, cliente, json.dumps(partidas), email_cliente, telefono_cliente))
+        if cur.rowcount != 1:
+            conn.rollback()
+            return "existe" if solo_nuevo else False
+        if historial:
+            usuario, razon, cambios = historial
+            cur.execute("""
+                INSERT INTO partidas_historial (proyecto_codigo, usuario, razon, cambios)
+                VALUES (%s, %s, %s, %s)
+            """, (codigo, usuario, razon, json.dumps(cambios)))
         conn.commit()
-        cur.close(); conn.close()
+        cur.close()
         return True
     except Exception as e:
-        print(f"[DB] Error save: {e}")
+        registrar_error_db(f"guardar proyecto {codigo}", e)
         return False
+    finally:
+        if conn is not None:
+            conn.close()
 
 def delete_proyecto_db(codigo):
     """Elimina un proyecto de PostgreSQL."""
@@ -248,7 +329,7 @@ def delete_proyecto_db(codigo):
         cur.close(); conn.close()
         return True
     except Exception as e:
-        print(f"[DB] Error delete: {e}")
+        registrar_error_db(f"eliminar proyecto {codigo}", e)
         return False
 
 def guardar_historial_partidas(codigo, usuario, razon, cambios):
@@ -266,7 +347,7 @@ def guardar_historial_partidas(codigo, usuario, razon, cambios):
         cur.close(); conn.close()
         return True
     except Exception as e:
-        print(f"[DB] Error guardar historial partidas: {e}")
+        registrar_error_db(f"historial de partidas {codigo}", e)
         return False
 
 # Inicializar DB al arrancar
@@ -663,7 +744,7 @@ def login():
                                "modulos": modulos, "proyectos_asignados": proyectos,
                                "nombre": user["nombre"]})
         except Exception as e:
-            print(f"[LOGIN] Error BD: {e}")
+            registrar_error_db("login: leer usuarios", e)
 
         return jsonify({"ok": False, "msg": "Usuario o contraseña incorrectos"}), 401
 
@@ -736,7 +817,7 @@ def api_proyectos():
                     "comprobante_tipo": r["comprobante_tipo"]
                 })
         except Exception as e:
-            print(f"[GASTOS] Error leyendo manuales: {e}")
+            registrar_error_db("leer gastos manuales para totales", e)
             gastos_manuales = {}
             detalle_manuales = {}
 
@@ -817,7 +898,10 @@ def crear_proyecto():
         partidas.append((cod_partida, p["nombre"][:50], int(p["monto"])))
 
     # Guardar en PostgreSQL
-    if not save_proyecto_db(codigo, nombre, cliente, partidas):
+    guardado = save_proyecto_db(codigo, nombre, cliente, partidas, solo_nuevo=True)
+    if guardado == "existe":
+        return jsonify({"ok": False, "msg": f"El código '{codigo}' ya existe"}), 400
+    if guardado is not True:
         return jsonify({"ok": False, "msg": "No se pudo guardar el proyecto en la base de datos. Intentá de nuevo — si el problema sigue, puede ser un problema de conexión con la base de datos."}), 500
 
     # Crear en Odoo
@@ -900,14 +984,14 @@ def actualizar_partidas(codigo):
     if not cambios:
         return jsonify({"ok": False, "msg": "No se detectó ningún cambio en las partidas"}), 400
 
-    if not save_proyecto_db(codigo, p["nombre"], p["cliente"], partidas_finales):
+    usuario_admin = session.get("admin_user", "Admin")
+    if not save_proyecto_db(codigo, p["nombre"], p["cliente"], partidas_finales,
+                            historial=(usuario_admin, razon, cambios)):
         return jsonify({"ok": False, "msg": "No se pudo guardar el cambio en la base de datos. Intentá de nuevo — si el problema sigue, puede ser un problema de conexión con la base de datos."}), 500
 
     msg = "Presupuesto actualizado correctamente"
     if eliminadas:
         msg += f". Nota: {len(eliminadas)} partida(s) eliminada(s) — los gastos manuales ya registrados contra esas partidas permanecen en la base de datos para no perder el historial, pero esas partidas dejarán de mostrarse en el CRM."
-
-    guardar_historial_partidas(codigo, session.get("admin_user", "Admin"), razon, cambios)
 
     return jsonify({"ok": True, "msg": msg, "codigo": codigo,
                     "partidas": len(partidas_finales)})
@@ -942,7 +1026,7 @@ def historial_partidas(codigo):
             })
         return jsonify({"ok": True, "historial": historial})
     except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)[:200]}), 500
+        return error_db(f"leer historial de partidas {codigo}", e, msg="No se pudo leer el historial.")
 
 @app.route("/api/admin/proyectos-lista")
 def lista_proyectos():
@@ -990,11 +1074,14 @@ def actualizar_contacto():
               get_proyectos().get(codigo, {}).get("cliente", ""),
               json.dumps(get_proyectos().get(codigo, {}).get("partidas", [])),
               email, telefono))
+        actualizados = cur.rowcount
         conn.commit()
         cur.close(); conn.close()
+        if actualizados != 1:
+            return error_db(f"actualizar contacto {codigo}", RuntimeError("UPSERT no afectó ninguna fila"))
         return jsonify({"ok": True})
     except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return error_db(f"actualizar contacto {codigo}", e)
 
 
 @app.route("/api/admin/eliminar-proyecto/<codigo>", methods=["DELETE"])
@@ -1019,7 +1106,16 @@ def eliminar_proyecto(codigo):
             return jsonify({"ok": True})
         return jsonify({"ok": False, "msg": "Proyecto no encontrado"}), 404
     except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return error_db(f"eliminar proyecto {codigo}", e, msg="No se pudo eliminar el proyecto (no se borró nada).")
+
+
+@app.route("/api/admin/errores-db")
+def ver_errores_db():
+    """Últimos errores de base de datos registrados desde que arrancó el servidor (solo admin principal)."""
+    if not es_admin_principal():
+        return jsonify({"error": "No autorizado"}), 401
+    return jsonify({"alertas_email": bool(ALERTA_EMAIL and SENDGRID_API_KEY),
+                    "errores": list(reversed(ERRORES_DB))})
 
 
 @app.route("/api/admin/limpiar-proyecto/<codigo>", methods=["DELETE"])
@@ -1484,8 +1580,7 @@ Devolvé ÚNICAMENTE JSON válido sin backticks:
         })
 
     except Exception as e:
-        print(f"[CRONOGRAMA] ERROR: {e}")
-        return jsonify({"ok": False, "msg": str(e)[:200]}), 500
+        return error_db(f"generar cronograma {codigo}", e, msg=f"No se pudo generar/guardar el cronograma: {str(e)[:150]}")
 
 
 @app.route("/api/cronograma/<codigo>")
@@ -1506,6 +1601,7 @@ def get_cronograma(codigo):
         cur.close(); conn.close()
         return jsonify([dict(r) for r in rows])
     except Exception as e:
+        registrar_error_db(f"lectura {request.path}", e)
         return jsonify({"error": str(e)}), 500
 
 
@@ -1537,6 +1633,8 @@ def actualizar_cronograma():
         row = cur.fetchone()
         conn.commit()
         cur.close(); conn.close()
+        if not row:
+            return jsonify({"ok": False, "msg": "Capítulo no encontrado: no se guardó ningún cambio."}), 404
 
         # Notificar al cliente
         if row:
@@ -1550,7 +1648,7 @@ def actualizar_cronograma():
 
         return jsonify({"ok": True})
     except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return error_db(f"actualizar cronograma (capítulo {cap_id})", e)
 
 
 @app.route("/api/bitacora/<codigo>")
@@ -1569,6 +1667,7 @@ def get_bitacora(codigo):
         cur.close(); conn.close()
         return jsonify([dict(r) for r in rows])
     except Exception as e:
+        registrar_error_db(f"lectura {request.path}", e)
         return jsonify({"error": str(e)}), 500
 
 
@@ -1609,7 +1708,7 @@ def agregar_bitacora():
 
         return jsonify({"ok": True, "id": new_id})
     except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return error_db(f"agregar bitácora {codigo}", e)
 
 
 @app.route("/api/fotos/<codigo>")
@@ -1630,6 +1729,7 @@ def get_fotos(codigo):
         cur.close(); conn.close()
         return jsonify([dict(r) for r in rows])
     except Exception as e:
+        registrar_error_db(f"lectura {request.path}", e)
         return jsonify({"error": str(e)}), 500
 
 
@@ -1648,6 +1748,7 @@ def get_foto_imagen(foto_id):
             return jsonify({"error": "Sin imagen"}), 404
         return jsonify({"imagen_b64": row[0]})
     except Exception as e:
+        registrar_error_db(f"lectura {request.path}", e)
         return jsonify({"error": str(e)}), 500
 
 
@@ -1723,7 +1824,7 @@ El pct_avance debe ser un número entero entre 0 y 100."""
         cur.close(); conn.close()
         return jsonify({"ok": True, "id": new_id, "pct_estimado": pct_estimado, "nota_claude": nota})
     except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return error_db(f"subir foto {codigo}", e, msg="No se pudo guardar la foto en la base de datos. Intentá de nuevo.")
 
 
 @app.route("/api/fotos/eliminar/<int:foto_id>", methods=["DELETE"])
@@ -1735,11 +1836,14 @@ def eliminar_foto(foto_id):
         conn = get_db()
         cur = conn.cursor()
         cur.execute("DELETE FROM fotos_obra WHERE id = %s", (foto_id,))
+        borrados = cur.rowcount
         conn.commit()
         cur.close(); conn.close()
+        if borrados == 0:
+            return jsonify({"ok": False, "msg": "El registro ya no existe (no se borró nada)."}), 404
         return jsonify({"ok": True})
     except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return error_db(f"eliminar foto {foto_id}", e, msg="No se pudo eliminar. Intentá de nuevo.")
 
 
 @app.route("/api/bitacora/eliminar/<int:entrada_id>", methods=["DELETE"])
@@ -1751,11 +1855,14 @@ def eliminar_bitacora(entrada_id):
         conn = get_db()
         cur = conn.cursor()
         cur.execute("DELETE FROM bitacora WHERE id = %s", (entrada_id,))
+        borrados = cur.rowcount
         conn.commit()
         cur.close(); conn.close()
+        if borrados == 0:
+            return jsonify({"ok": False, "msg": "El registro ya no existe (no se borró nada)."}), 404
         return jsonify({"ok": True})
     except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return error_db(f"eliminar bitácora {entrada_id}", e, msg="No se pudo eliminar. Intentá de nuevo.")
 
 
 @app.route("/api/fotos/aprobar", methods=["POST"])
@@ -1777,9 +1884,13 @@ def aprobar_foto():
         """, (pct_confirmado, foto_id))
         row = cur.fetchone()
         conn.commit()
+        if not row:
+            cur.close(); conn.close()
+            return jsonify({"ok": False, "msg": "Foto no encontrada: no se aprobó nada."}), 404
 
-        # Actualizar cronograma (separado para no bloquear si falla)
-        if row and pct_confirmado is not None:
+        # Actualizar cronograma (separado: la aprobación de la foto ya quedó guardada)
+        aviso = None
+        if pct_confirmado is not None:
             try:
                 cur.execute("""
                     UPDATE cronograma SET pct_avance = %s,
@@ -1788,29 +1899,33 @@ def aprobar_foto():
                                       ELSE estado END
                     WHERE proyecto_codigo = %s AND LOWER(capitulo) = LOWER(%s)
                 """, (pct_confirmado, pct_confirmado, pct_confirmado, row[0], row[1]))
+                actualizados = cur.rowcount
                 conn.commit()
+                if actualizados == 0:
+                    aviso = (f"La foto quedó aprobada, pero el cronograma NO se actualizó: no hay un capítulo "
+                             f"llamado '{row[1] or '(sin capítulo)'}' en el cronograma de este proyecto.")
             except Exception as e2:
-                print(f"[APROBAR] No se pudo actualizar cronograma: {e2}")
+                conn.rollback()
+                registrar_error_db(f"aprobar foto {foto_id} → actualizar cronograma", e2)
+                aviso = "La foto quedó aprobada, pero no se pudo actualizar el % en el cronograma. Actualizalo a mano."
 
         cur.close(); conn.close()
 
         # Notificar al cliente (no bloquea si falla)
-        if row:
-            try:
-                codigo_proy, capitulo = row
-                email, nombre_cli = get_email_cliente(codigo_proy)
-                if email:
-                    proyectos = get_proyectos()
-                    nombre_proy = proyectos.get(codigo_proy, {}).get("nombre", codigo_proy)
-                    enviar_notificacion_email(email, nombre_cli, nombre_proy, "foto",
-                        f"Nueva foto aprobada del capítulo <strong>{capitulo}</strong> con avance de <strong>{pct_confirmado}%</strong>.")
-            except Exception as e3:
-                print(f"[APROBAR] Error en notificación: {e3}")
+        try:
+            codigo_proy, capitulo = row
+            email, nombre_cli = get_email_cliente(codigo_proy)
+            if email:
+                proyectos = get_proyectos()
+                nombre_proy = proyectos.get(codigo_proy, {}).get("nombre", codigo_proy)
+                enviar_notificacion_email(email, nombre_cli, nombre_proy, "foto",
+                    f"Nueva foto aprobada del capítulo <strong>{capitulo}</strong> con avance de <strong>{pct_confirmado}%</strong>.")
+        except Exception as e3:
+            log.warning("[APROBAR] Error en notificación: %s", e3)
 
-        return jsonify({"ok": True})
+        return jsonify({"ok": True, "aviso": aviso} if aviso else {"ok": True})
     except Exception as e:
-        print(f"[APROBAR] Error: {e}")
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return error_db(f"aprobar foto {foto_id}", e, msg="No se pudo aprobar la foto. Intentá de nuevo.")
 
 # ═══════════════════════════════════════════════════════════════
 # MÓDULO: GASTOS MANUALES (sin factura)
@@ -1835,6 +1950,7 @@ def get_gastos(codigo):
         cur.close(); conn.close()
         return jsonify([dict(r) for r in rows])
     except Exception as e:
+        registrar_error_db(f"lectura {request.path}", e)
         return jsonify({"error": str(e)}), 500
 
 
@@ -1853,6 +1969,7 @@ def get_comprobante(gasto_id):
             return jsonify({"error": "Sin comprobante"}), 404
         return jsonify({"comprobante_b64": row[0], "tipo": row[1]})
     except Exception as e:
+        registrar_error_db(f"lectura {request.path}", e)
         return jsonify({"error": str(e)}), 500
 
 
@@ -1916,8 +2033,7 @@ def agregar_gasto():
 
         return jsonify({"ok": True, "id": new_id})
     except Exception as e:
-        print(f"[GASTOS] Error: {e}")
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return error_db(f"agregar gasto {codigo}", e, msg="No se pudo registrar el gasto en la base de datos. Intentá de nuevo.")
 
 
 @app.route("/api/gastos/eliminar/<int:gasto_id>", methods=["DELETE"])
@@ -1929,11 +2045,14 @@ def eliminar_gasto(gasto_id):
         conn = get_db()
         cur = conn.cursor()
         cur.execute("DELETE FROM gastos_manuales WHERE id = %s", (gasto_id,))
+        borrados = cur.rowcount
         conn.commit()
         cur.close(); conn.close()
+        if borrados == 0:
+            return jsonify({"ok": False, "msg": "El registro ya no existe (no se borró nada)."}), 404
         return jsonify({"ok": True})
     except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return error_db(f"eliminar gasto {gasto_id}", e, msg="No se pudo eliminar. Intentá de nuevo.")
 
 
 @app.route("/api/gastos/totales/<codigo>")
@@ -1954,6 +2073,7 @@ def get_gastos_totales(codigo):
         cur.close(); conn.close()
         return jsonify({r["partida_codigo"]: float(r["total"]) for r in rows})
     except Exception as e:
+        registrar_error_db(f"lectura {request.path}", e)
         return jsonify({"error": str(e)}), 500
 
 # ═══════════════════════════════════════════════════════════════
@@ -2743,6 +2863,7 @@ def listar_usuarios():
         cur.close(); conn.close()
         return jsonify(rows)
     except Exception as e:
+        registrar_error_db(f"lectura {request.path}", e)
         return jsonify({"error": str(e)}), 500
 
 
@@ -2782,7 +2903,7 @@ def crear_usuario():
     except Exception as e:
         if "unique" in str(e).lower():
             return jsonify({"ok": False, "msg": f"El usuario '{usuario}' ya existe"}), 400
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return error_db(f"crear usuario {usuario}", e)
 
 
 @app.route("/api/usuarios/actualizar/<int:user_id>", methods=["PUT"])
@@ -2817,11 +2938,14 @@ def actualizar_usuario(user_id):
 
         params.append(user_id)
         cur.execute(f"UPDATE usuarios SET {', '.join(updates)} WHERE id = %s", params)
+        actualizados = cur.rowcount
         conn.commit()
         cur.close(); conn.close()
+        if actualizados == 0:
+            return jsonify({"ok": False, "msg": "Usuario no encontrado: no se guardó ningún cambio."}), 404
         return jsonify({"ok": True})
     except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return error_db(f"actualizar usuario {user_id}", e)
 
 
 @app.route("/api/usuarios/eliminar/<int:user_id>", methods=["DELETE"])
@@ -2833,11 +2957,14 @@ def eliminar_usuario(user_id):
         conn = get_db()
         cur = conn.cursor()
         cur.execute("UPDATE usuarios SET activo = FALSE WHERE id = %s", (user_id,))
+        actualizados = cur.rowcount
         conn.commit()
         cur.close(); conn.close()
+        if actualizados == 0:
+            return jsonify({"ok": False, "msg": "Usuario no encontrado."}), 404
         return jsonify({"ok": True})
     except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        return error_db(f"desactivar usuario {user_id}", e)
 
 # ═══════════════════════════════════════════════════════════════
 # MÓDULO: FLUJO DE CAJA
