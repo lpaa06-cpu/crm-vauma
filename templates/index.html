@@ -307,6 +307,7 @@
       <button id="btn-nuevo-proyecto" class="btn-nuevo" style="display:none" onclick="abrirModalNuevo()">+ Proyecto</button>
       <button id="btn-planos" class="btn-nuevo" style="display:none" onclick="abrirModalPlanos()">📐 Desde Planos</button>
       <button id="btn-obra" class="btn-nuevo" style="display:none" onclick="abrirModalObra()">🏗️ Control de Obra</button>
+      <button id="btn-compras" class="btn-nuevo" style="display:none" onclick="abrirModalCompras()">🧱 Compras</button>
       <button id="btn-usuarios" class="btn-nuevo" style="display:none" onclick="abrirModalUsuarios()">👥 Usuarios</button>
       <div id="btn-informes-wrap" style="display:none;position:relative">
         <button class="btn-nuevo" onclick="toggleMenuInformes()">📄 Informes ▾</button>
@@ -803,6 +804,7 @@ async function doLogin(){
     session.admin=data.admin;
     session.rol = data.rol || "admin_principal";
     session.modulos = data.modulos || [];
+    session.usuario = body.usuario || "";
     session.proyectosAsignados = Array.isArray(data.proyectos_asignados) ? data.proyectos_asignados : null;
     document.getElementById("login-screen").style.display="none";
     document.getElementById("app-screen").style.display="block";
@@ -827,6 +829,8 @@ async function doLogin(){
         document.getElementById("btn-informes-wrap").style.display="inline-flex";
       if(esAdminPrincipal || tiene("gestion_usuarios"))
         document.getElementById("btn-usuarios").style.display="inline-flex";
+      if(tiene("pedidos_materiales") || tiene("ordenes_compra") || tiene("aprobacion_financiera"))
+        document.getElementById("btn-compras").style.display="inline-flex";
 
     } else {
       document.getElementById("btn-informes-wrap").style.display="inline-flex";
@@ -2031,12 +2035,15 @@ const MODULOS_LABELS = {
   desde_planos: "📐 Desde Planos",
   informes_pdf: "📄 Informes PDF",
   crear_proyectos: "➕ Crear Proyectos",
-  gestion_usuarios: "👥 Gestión Usuarios"
+  gestion_usuarios: "👥 Gestión Usuarios",
+  pedidos_materiales: "📋 Pedidos de Materiales",
+  ordenes_compra: "🧾 Órdenes de Compra y Proveedores",
+  aprobacion_financiera: "💳 Aprobación Financiera de OC"
 };
 
 const MODULOS_POR_ROL = {
-  administrativo: ["control_financiero","control_obra","cronograma","fotos_bitacora","gastos_manuales","informes_pdf"],
-  residente: ["cronograma","fotos_bitacora"]
+  administrativo: ["control_financiero","control_obra","cronograma","fotos_bitacora","gastos_manuales","informes_pdf","pedidos_materiales","ordenes_compra"],
+  residente: ["cronograma","fotos_bitacora","pedidos_materiales"]
 };
 
 function abrirModalUsuarios(){
@@ -2498,5 +2505,6 @@ async function descargarDetalladoPlanos(){
   document.body.appendChild(a); a.click(); a.remove();
 }
 </script>
+<script src="/static/compras.js"></script>
 </body>
 </html>

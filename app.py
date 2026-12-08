@@ -73,13 +73,14 @@ def verificar_password(password, hashed):
 
 MODULOS_DISPONIBLES = [
     "control_financiero","control_obra","cronograma","fotos_bitacora",
-    "gastos_manuales","desde_planos","informes_pdf","crear_proyectos","gestion_usuarios"
+    "gastos_manuales","desde_planos","informes_pdf","crear_proyectos","gestion_usuarios",
+    "pedidos_materiales","ordenes_compra","aprobacion_financiera"
 ]
 
 MODULOS_POR_ROL = {
     "admin_principal": MODULOS_DISPONIBLES,
-    "administrativo": ["control_financiero","control_obra","cronograma","fotos_bitacora","gastos_manuales","informes_pdf"],
-    "residente": ["cronograma","fotos_bitacora"]
+    "administrativo": ["control_financiero","control_obra","cronograma","fotos_bitacora","gastos_manuales","informes_pdf","pedidos_materiales","ordenes_compra"],
+    "residente": ["cronograma","fotos_bitacora","pedidos_materiales"]
 }
 
 def init_db():
@@ -275,6 +276,10 @@ init_db()
 def get_proyectos():
     """Retorna todos los proyectos: base + dinámicos desde DB."""
     return {**PROYECTOS_BASE, **get_proyectos_db()}
+
+# ── Módulo de compras: pedidos de materiales y órdenes de compra (compras.py) ──
+from compras import registrar_compras
+registrar_compras(app, get_db, get_proyectos, crear_tablas=bool(DATABASE_URL))
 
 def get_email_cliente(codigo_proyecto):
     """Obtiene el email del cliente desde la base de datos."""
