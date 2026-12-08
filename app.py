@@ -74,7 +74,7 @@ def verificar_password(password, hashed):
 MODULOS_DISPONIBLES = [
     "control_financiero","control_obra","cronograma","fotos_bitacora",
     "gastos_manuales","desde_planos","informes_pdf","crear_proyectos","gestion_usuarios",
-    "pedidos_materiales","ordenes_compra"
+    "pedidos_materiales","ordenes_compra","aprobacion_financiera"
 ]
 
 MODULOS_POR_ROL = {

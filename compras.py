@@ -6,9 +6,12 @@ Flujo:
   2. El admin principal aprueba o rechaza el pedido (rechazar exige motivo).
   3. Un usuario con el módulo "ordenes_compra" genera la orden de compra a un
      proveedor del catálogo, partiendo del pedido aprobado (o sin pedido) y
-     poniendo precios. Si la crea el admin principal queda aprobada de una vez;
-     si no, queda pendiente hasta que el admin principal la apruebe.
-  4. Cuando llega el material se marca la OC como recibida. Esto NO crea un
+     poniendo precios.
+  4. La OC lleva dos aprobaciones: primero el admin principal y después el
+     administrador financiero (usuario con el módulo "aprobacion_financiera").
+     Tienen que ser dos personas distintas. Si el admin principal crea la OC,
+     su aprobación va implícita y queda esperando al financiero.
+  5. Cuando llega el material se marca la OC como recibida. Esto NO crea un
      gasto: el gasto se sigue registrando a mano en "Gastos" (decisión de Luis).
 
 Se registra desde app.py con registrar_compras(app, get_db, get_proyectos).
@@ -22,9 +25,12 @@ from psycopg2.extras import RealDictCursor
 
 MODULO_PEDIDOS = "pedidos_materiales"
 MODULO_OC = "ordenes_compra"
+MODULO_FIN = "aprobacion_financiera"
 
 ESTADOS_PEDIDO = ("pendiente", "aprobado", "rechazado", "en_oc", "recibido", "cancelado")
-ESTADOS_OC = ("pendiente", "aprobada", "rechazada", "recibida", "anulada")
+# pendiente → (admin principal) → por_aprobar_fin → (administrador financiero) → aprobada → recibida
+ESTADOS_OC = ("pendiente", "por_aprobar_fin", "aprobada", "rechazada", "recibida", "anulada")
+OC_ACTIVAS = ("pendiente", "por_aprobar_fin", "aprobada", "recibida")
 UNIDADES = ("unid", "m", "m2", "m3", "kg", "qq", "saco", "galón", "litro", "caja", "rollo", "lámina", "global")
 
 SQL_TABLAS = [
@@ -93,12 +99,18 @@ SQL_TABLAS = [
         creado_por VARCHAR(100),
         aprobado_por VARCHAR(100),
         aprobado_en TIMESTAMP,
+        aprobado_fin_por VARCHAR(100),
+        aprobado_fin_en TIMESTAMP,
+        rechazado_por VARCHAR(100),
         recibido_por VARCHAR(100),
         recibido_en TIMESTAMP,
         nota_recepcion TEXT,
         creado_en TIMESTAMP DEFAULT NOW()
     )
     """,
+    "ALTER TABLE ordenes_compra ADD COLUMN IF NOT EXISTS aprobado_fin_por VARCHAR(100)",
+    "ALTER TABLE ordenes_compra ADD COLUMN IF NOT EXISTS aprobado_fin_en TIMESTAMP",
+    "ALTER TABLE ordenes_compra ADD COLUMN IF NOT EXISTS rechazado_por VARCHAR(100)",
     "CREATE INDEX IF NOT EXISTS idx_oc_proyecto ON ordenes_compra (proyecto_codigo, estado)",
     """
     CREATE TABLE IF NOT EXISTS oc_items (
@@ -126,7 +138,7 @@ def tiene_modulo(modulo):
 
 
 def tiene_compras():
-    return tiene_modulo(MODULO_PEDIDOS) or tiene_modulo(MODULO_OC)
+    return tiene_modulo(MODULO_PEDIDOS) or tiene_modulo(MODULO_OC) or tiene_modulo(MODULO_FIN)
 
 
 def puede_ver_proyecto(codigo):
@@ -534,7 +546,7 @@ def registrar_compras(app, get_db, get_proyectos, crear_tablas=True):
                       str(data.get("lugar_entrega", "")).strip(),
                       str(data.get("notas", "")).strip(),
                       subtotal, iva_pct, iva, total,
-                      "aprobada" if auto else "pendiente", usuario_actual(),
+                      "por_aprobar_fin" if auto else "pendiente", usuario_actual(),
                       usuario_actual() if auto else None, auto))
                 row = cur.fetchone()
                 numero = f"OC-{row['fecha'].year}-{row['id']:04d}"
@@ -546,7 +558,7 @@ def registrar_compras(app, get_db, get_proyectos, crear_tablas=True):
                                  it["precio_unitario"], it["total"]))
                 if pedido_id:
                     cur.execute("UPDATE pedidos_material SET estado='en_oc' WHERE id=%s", (int(pedido_id),))
-                return {"id": row["id"], "numero": numero, "estado": "aprobada" if auto else "pendiente",
+                return {"id": row["id"], "numero": numero, "estado": "por_aprobar_fin" if auto else "pendiente",
                         "total": float(total)}
             return jsonify({"ok": True, **con_db(run)})
         except LookupError as e:
@@ -565,7 +577,7 @@ def registrar_compras(app, get_db, get_proyectos, crear_tablas=True):
         """Si la OC se cae (rechazada/anulada), el pedido vuelve a 'aprobado' para otra OC."""
         if oc["pedido_id"]:
             cur.execute("""SELECT COUNT(*) AS n FROM ordenes_compra WHERE pedido_id=%s AND id<>%s
-                           AND estado IN ('pendiente','aprobada','recibida')""", (oc["pedido_id"], oc["id"]))
+                           AND estado = ANY(%s)""", (oc["pedido_id"], oc["id"], list(OC_ACTIVAS)))
             if cur.fetchone()["n"] == 0:
                 cur.execute("UPDATE pedidos_material SET estado='aprobado' WHERE id=%s AND estado='en_oc'",
                             (oc["pedido_id"],))
@@ -579,6 +591,8 @@ def registrar_compras(app, get_db, get_proyectos, crear_tablas=True):
                 validar(oc)
                 return aplicar(cur, oc)
             return jsonify({"ok": True, **(con_db(run) or {})})
+        except PermissionError as e:
+            return no_autorizado(str(e) or "No autorizado")
         except LookupError as e:
             return error(str(e), 404)
         except ValueError as e:
@@ -586,8 +600,9 @@ def registrar_compras(app, get_db, get_proyectos, crear_tablas=True):
 
     @app.route("/api/compras/ordenes/<int:oc_id>/revisar", methods=["POST"])
     def compras_revisar_orden(oc_id):
-        if not es_admin_principal():
-            return no_autorizado("Solo el administrador principal aprueba órdenes de compra")
+        """Dos aprobaciones: admin principal (pendiente → por_aprobar_fin) y luego
+        administrador financiero (por_aprobar_fin → aprobada), personas distintas.
+        Cualquiera de los dos puede rechazar en su paso, con motivo."""
         data = request.json or {}
         accion = data.get("accion")
         motivo = str(data.get("motivo", "")).strip()
@@ -595,19 +610,34 @@ def registrar_compras(app, get_db, get_proyectos, crear_tablas=True):
             return error("Acción inválida")
         if accion == "rechazar" and not motivo:
             return error("Indique el motivo del rechazo")
+        if not (es_admin_principal() or tiene_modulo(MODULO_FIN)):
+            return no_autorizado()
 
         def validar(oc):
-            if oc["estado"] != "pendiente":
+            if oc["estado"] == "pendiente":
+                if not es_admin_principal():
+                    raise PermissionError("Primero la aprueba el administrador principal")
+            elif oc["estado"] == "por_aprobar_fin":
+                if not tiene_modulo(MODULO_FIN):
+                    raise PermissionError("Esta orden espera la aprobación del administrador financiero")
+                if accion == "aprobar" and oc["aprobado_por"] == usuario_actual():
+                    raise PermissionError("La aprobación financiera la tiene que dar otra persona")
+            else:
                 raise ValueError(f"La orden ya está '{oc['estado']}'")
 
         def aplicar(cur, oc):
-            if accion == "aprobar":
-                cur.execute("""UPDATE ordenes_compra SET estado='aprobada', aprobado_por=%s, aprobado_en=NOW()
+            if accion == "rechazar":
+                cur.execute("UPDATE ordenes_compra SET estado='rechazada', motivo=%s, rechazado_por=%s WHERE id=%s",
+                            (motivo, usuario_actual(), oc_id))
+                _liberar_pedido(cur, oc)
+                return {"estado": "rechazada"}
+            if oc["estado"] == "pendiente":
+                cur.execute("""UPDATE ordenes_compra SET estado='por_aprobar_fin', aprobado_por=%s, aprobado_en=NOW()
                                WHERE id=%s""", (usuario_actual(), oc_id))
-                return {"estado": "aprobada"}
-            cur.execute("UPDATE ordenes_compra SET estado='rechazada', motivo=%s WHERE id=%s", (motivo, oc_id))
-            _liberar_pedido(cur, oc)
-            return {"estado": "rechazada"}
+                return {"estado": "por_aprobar_fin"}
+            cur.execute("""UPDATE ordenes_compra SET estado='aprobada', aprobado_fin_por=%s, aprobado_fin_en=NOW()
+                           WHERE id=%s""", (usuario_actual(), oc_id))
+            return {"estado": "aprobada"}
         return _accion_orden(oc_id, validar, aplicar)
 
     @app.route("/api/compras/ordenes/<int:oc_id>/recibir", methods=["POST"])
@@ -638,7 +668,7 @@ def registrar_compras(app, get_db, get_proyectos, crear_tablas=True):
             return error("Indique el motivo de la anulación")
 
         def validar(oc):
-            if oc["estado"] not in ("pendiente", "aprobada"):
+            if oc["estado"] not in ("pendiente", "por_aprobar_fin", "aprobada"):
                 raise ValueError(f"No se puede anular una orden '{oc['estado']}'")
 
         def aplicar(cur, oc):
@@ -662,7 +692,7 @@ def registrar_compras(app, get_db, get_proyectos, crear_tablas=True):
                 SELECT partida_codigo,
                        SUM(total) FILTER (WHERE estado = 'aprobada') AS por_recibir,
                        SUM(total) FILTER (WHERE estado = 'recibida') AS recibido,
-                       SUM(total) FILTER (WHERE estado = 'pendiente') AS por_aprobar
+                       SUM(total) FILTER (WHERE estado IN ('pendiente','por_aprobar_fin')) AS por_aprobar
                 FROM ordenes_compra WHERE proyecto_codigo = %s GROUP BY partida_codigo
             """, (codigo,))
             oc = {r["partida_codigo"]: r for r in cur.fetchall()}
@@ -670,9 +700,12 @@ def registrar_compras(app, get_db, get_proyectos, crear_tablas=True):
                                   COUNT(*) FILTER (WHERE estado='aprobado') AS pedidos_sin_oc
                            FROM pedidos_material WHERE proyecto_codigo=%s""", (codigo,))
             cont = _json(cur.fetchone())
-            cur.execute("""SELECT COUNT(*) AS n FROM ordenes_compra
-                           WHERE proyecto_codigo=%s AND estado='pendiente'""", (codigo,))
-            cont["ordenes_por_aprobar"] = cur.fetchone()["n"]
+            cur.execute("""SELECT COUNT(*) FILTER (WHERE estado='pendiente') AS n,
+                                  COUNT(*) FILTER (WHERE estado='por_aprobar_fin') AS fin
+                           FROM ordenes_compra WHERE proyecto_codigo=%s""", (codigo,))
+            r = cur.fetchone()
+            cont["ordenes_por_aprobar"] = r["n"]
+            cont["ordenes_por_aprobar_fin"] = r["fin"]
             return oc, cont
         oc, cont = con_db(run)
         partidas = []
@@ -743,7 +776,8 @@ def generar_pdf_oc(oc, items, proyecto_nombre, empresa=None):
     def fmtf(d):
         return d.strftime("%d/%m/%Y") if d else "—"
 
-    estado = {"pendiente": "PENDIENTE DE APROBACIÓN", "aprobada": "APROBADA", "recibida": "RECIBIDA",
+    estado = {"pendiente": "PENDIENTE DE APROBACIÓN", "por_aprobar_fin": "PENDIENTE DE APROBACIÓN FINANCIERA",
+              "aprobada": "APROBADA", "recibida": "RECIBIDA",
               "rechazada": "RECHAZADA", "anulada": "ANULADA"}.get(oc["estado"], oc["estado"].upper())
     story = [
         Table([[Paragraph(f"<b>{esc(empresa)}</b>", ParagraphStyle("e", parent=normal, fontSize=12)),
@@ -795,10 +829,12 @@ def generar_pdf_oc(oc, items, proyecto_nombre, empresa=None):
         ("LINEABOVE", (4, n + 2), (-1, n + 2), 1.2, marca)]))
     if oc["notas"]:
         story += [Spacer(1, 12), Paragraph(f"<b>Notas:</b> {esc(oc['notas'])}", normal)]
-    story += [Spacer(1, 40), Table([["", ""], ["Elaborado por: " + esc(oc["creado_por"]),
-                                               "Aprobado por: " + esc(oc["aprobado_por"] or "")]],
-                                   colWidths=[9 * cm, 9 * cm], style=[
+    story += [Spacer(1, 40), Table([["", "", ""], ["Elaborado por: " + esc(oc["creado_por"]),
+                                                   "Aprobado por: " + esc(oc["aprobado_por"] or ""),
+                                                   "Aprob. financiera: " + esc(oc["aprobado_fin_por"] or "")]],
+                                   colWidths=[6 * cm, 6 * cm, 6 * cm], style=[
         ("LINEABOVE", (0, 1), (0, 1), 0.6, colors.black), ("LINEABOVE", (1, 1), (1, 1), 0.6, colors.black),
+        ("LINEABOVE", (2, 1), (2, 1), 0.6, colors.black),
         ("FONTSIZE", (0, 0), (-1, -1), 9), ("LEFTPADDING", (0, 0), (-1, -1), 12),
         ("RIGHTPADDING", (0, 0), (-1, -1), 12)])]
     story += [Spacer(1, 16), Paragraph("Favor indicar el número de orden de compra en la factura.", small)]

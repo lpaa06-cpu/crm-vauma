@@ -829,7 +829,7 @@ async function doLogin(){
         document.getElementById("btn-informes-wrap").style.display="inline-flex";
       if(esAdminPrincipal || tiene("gestion_usuarios"))
         document.getElementById("btn-usuarios").style.display="inline-flex";
-      if(tiene("pedidos_materiales") || tiene("ordenes_compra"))
+      if(tiene("pedidos_materiales") || tiene("ordenes_compra") || tiene("aprobacion_financiera"))
         document.getElementById("btn-compras").style.display="inline-flex";
 
     } else {
@@ -2037,7 +2037,8 @@ const MODULOS_LABELS = {
   crear_proyectos: "➕ Crear Proyectos",
   gestion_usuarios: "👥 Gestión Usuarios",
   pedidos_materiales: "📋 Pedidos de Materiales",
-  ordenes_compra: "🧾 Órdenes de Compra y Proveedores"
+  ordenes_compra: "🧾 Órdenes de Compra y Proveedores",
+  aprobacion_financiera: "💳 Aprobación Financiera de OC"
 };
 
 const MODULOS_POR_ROL = {
