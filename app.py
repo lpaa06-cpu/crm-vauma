@@ -206,6 +206,8 @@ def init_db():
                 creado_en TIMESTAMP DEFAULT NOW()
             )
         """)
+        # Clave de acceso del cliente (hash). Vacía = proyecto sin clave asignada todavía.
+        cur.execute("ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS clave_cliente_hash TEXT DEFAULT ''")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS cronograma (
                 id SERIAL PRIMARY KEY,
@@ -288,8 +290,6 @@ def init_db():
                 creado_en TIMESTAMP DEFAULT NOW()
             )
         """)
-        # Clave de acceso del cliente (hash). Vacía = proyecto sin clave asignada todavía.
-        cur.execute("ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS clave_cliente_hash TEXT DEFAULT ''")
         conn.commit()
         cur.close()
         conn.close()
