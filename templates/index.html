@@ -1666,7 +1666,7 @@ function abrirLightbox(id, capitulo, fecha, pct, nota, aprobado){
     lbImg.src = "";
     fetch(`/api/fotos/imagen/${id}`)
       .then(r=>r.json())
-      .then(d=>{ if(d.imagen_b64) lbImg.src=`data:image/jpeg;base64,${d.imagen_b64}`; })
+      .then(d=>{ const src = srcFoto(d); if(src) lbImg.src = src; })
       .catch(()=>{});
   }
   document.addEventListener("keydown", lightboxKeyHandler);
@@ -1717,20 +1717,28 @@ function lightboxKeyHandler(e){
   if(e.key === "Escape") cerrarLightbox();
 }
 
+// La API devuelve "url" (archivo en el bucket) o "imagen_b64" (registros viejos en Postgres)
+function srcFoto(d){
+  if(d.url) return d.url;
+  if(d.imagen_b64) return `data:image/jpeg;base64,${d.imagen_b64}`;
+  return "";
+}
+
 async function cargarImagenFoto(id){
   try {
     const res = await fetch(`/api/fotos/imagen/${id}`);
     if(!res.ok) return;
     const data = await res.json();
-    if(!data.imagen_b64) return;
+    const src = srcFoto(data);
+    if(!src) return;
     const img = document.getElementById(`fotoimg-${id}`);
     if(img){
-      img.src = `data:image/jpeg;base64,${data.imagen_b64}`;
+      img.src = src;
     }
     // También actualizar en vista cliente si existe
     const imgCliente = document.getElementById(`fotoimg-cli-${id}`);
     if(imgCliente){
-      imgCliente.src = `data:image/jpeg;base64,${data.imagen_b64}`;
+      imgCliente.src = src;
     }
   } catch(e){ console.log('Error cargando foto', id, e); }
 }
@@ -2311,14 +2319,16 @@ async function eliminarGasto(id){
 async function verComprobante(id, tipo){
   const res = await fetch(`/api/gastos/comprobante/${id}`);
   const data = await res.json();
-  if(!data.comprobante_b64){ alert("Sin comprobante disponible"); return; }
-  if(tipo === "pdf"){
+  if(!data.url && !data.comprobante_b64){ alert("Sin comprobante disponible"); return; }
+  if(tipo === "pdf" && data.url){
+    window.open(data.url, "_blank");
+  } else if(tipo === "pdf"){
     const blob = new Blob([Uint8Array.from(atob(data.comprobante_b64), c=>c.charCodeAt(0))], {type:"application/pdf"});
     window.open(URL.createObjectURL(blob), "_blank");
   } else {
     // Mostrar en lightbox
     document.getElementById("lightbox-overlay").classList.add("open");
-    document.getElementById("lightbox-img").src = `data:image/jpeg;base64,${data.comprobante_b64}`;
+    document.getElementById("lightbox-img").src = data.url || `data:image/jpeg;base64,${data.comprobante_b64}`;
     document.getElementById("lb-capitulo").textContent = "Comprobante";
     document.getElementById("lb-fecha").textContent = "";
     document.getElementById("lb-pct").textContent = "";

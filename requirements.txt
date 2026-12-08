@@ -7,3 +7,4 @@ xlrd
 requests
 reportlab
 Pillow
+boto3
