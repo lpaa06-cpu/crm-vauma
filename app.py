@@ -10,6 +10,7 @@ import pandas as pd
 from werkzeug.security import generate_password_hash, check_password_hash
 import psycopg2
 from psycopg2.extras import RealDictCursor
+import storage
 from urllib.parse import urlparse
 import hmac, secrets, time, html
 
@@ -458,8 +459,24 @@ def guardar_historial_partidas(codigo, usuario, razon, cambios):
         registrar_error_db(f"historial de partidas {codigo}", e)
         return False
 
+def init_storage_columns():
+    """Columnas para guardar la llave del archivo en el bucket en lugar del base64."""
+    if not DATABASE_URL:
+        return
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("ALTER TABLE fotos_obra ADD COLUMN IF NOT EXISTS imagen_key TEXT")
+        cur.execute("ALTER TABLE gastos_manuales ADD COLUMN IF NOT EXISTS comprobante_key TEXT")
+        conn.commit()
+        cur.close(); conn.close()
+    except Exception as e:
+        print(f"[DB] Error agregando columnas de almacenamiento: {e}")
+
 # Inicializar DB al arrancar
 init_db()
+init_storage_columns()
+print(f"[STORAGE] Bucket {'habilitado' if storage.habilitado() else 'NO configurado: fotos y comprobantes se guardan en Postgres'}")
 
 def get_proyectos():
     """Retorna todos los proyectos: base + dinámicos desde DB."""
@@ -1240,12 +1257,20 @@ def eliminar_proyecto(codigo):
         cur = conn.cursor()
         cur.execute("DELETE FROM cronograma WHERE proyecto_codigo = %s", (codigo,))
         cur.execute("DELETE FROM bitacora WHERE proyecto_codigo = %s", (codigo,))
+        llaves = []
+        if storage.habilitado():
+            cur.execute("SELECT imagen_key FROM fotos_obra WHERE proyecto_codigo = %s AND imagen_key IS NOT NULL", (codigo,))
+            llaves += [r[0] for r in cur.fetchall()]
+            cur.execute("SELECT comprobante_key FROM gastos_manuales WHERE proyecto_codigo = %s AND comprobante_key IS NOT NULL", (codigo,))
+            llaves += [r[0] for r in cur.fetchall()]
         cur.execute("DELETE FROM fotos_obra WHERE proyecto_codigo = %s", (codigo,))
         cur.execute("DELETE FROM gastos_manuales WHERE proyecto_codigo = %s", (codigo,))
         cur.execute("DELETE FROM proyectos WHERE codigo = %s", (codigo,))
         deleted = cur.rowcount
         conn.commit()
         cur.close(); conn.close()
+        for llave in llaves:
+            storage.borrar(llave)
         if deleted > 0:
             return jsonify({"ok": True})
         return jsonify({"ok": False, "msg": "Proyecto no encontrado"}), 404
@@ -1890,17 +1915,19 @@ def get_fotos(codigo):
 
 @app.route("/api/fotos/imagen/<int:foto_id>")
 def get_foto_imagen(foto_id):
-    """Devuelve la imagen base64 de una foto específica."""
+    """Devuelve la imagen de una foto: URL firmada del bucket, o base64 si es un registro viejo."""
     if "tipo" not in session:
         return no_autorizado()
     try:
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("SELECT imagen_b64, proyecto_codigo, aprobado FROM fotos_obra WHERE id = %s", (foto_id,))
+        cur.execute("SELECT imagen_b64, proyecto_codigo, aprobado, imagen_key FROM fotos_obra WHERE id = %s", (foto_id,))
         row = cur.fetchone()
         cur.close(); conn.close()
         if not row or not puede_ver_proyecto(row[1]) or (es_cliente() and not row[2]):
             return no_autorizado()
+        if row[3] and storage.habilitado():
+            return jsonify({"url": storage.url_firmada(row[3])})
         if not row[0]:
             return jsonify({"error": "Sin imagen"}), 404
         return jsonify({"imagen_b64": row[0]})
@@ -1971,18 +1998,28 @@ El pct_avance debe ser un número entero entre 0 y 100."""
     except Exception as e:
         print(f"[FOTOS] Error Claude: {e}")
 
+    imagen_key = None
+    if storage.habilitado():
+        try:
+            imagen_key = storage.subir(storage.nueva_llave("fotos", codigo, ext), file_bytes, media_type)
+            b64_data = None
+        except Exception as e:
+            print(f"[FOTOS] Error subiendo al bucket: {e}")
+            return jsonify({"ok": False, "msg": "No se pudo guardar la imagen en el almacenamiento"}), 500
+
     try:
         conn = get_db()
         cur = conn.cursor()
         cur.execute("""
-            INSERT INTO fotos_obra (proyecto_codigo, fecha, autor, capitulo, nota, imagen_b64, pct_estimado, aprobado)
-            VALUES (%s, %s::date, %s, %s, %s, %s, %s, FALSE) RETURNING id
-        """, (codigo, fecha or "today", autor, capitulo, nota, b64_data, pct_estimado))
+            INSERT INTO fotos_obra (proyecto_codigo, fecha, autor, capitulo, nota, imagen_b64, imagen_key, pct_estimado, aprobado)
+            VALUES (%s, %s::date, %s, %s, %s, %s, %s, %s, FALSE) RETURNING id
+        """, (codigo, fecha or "today", autor, capitulo, nota, b64_data, imagen_key, pct_estimado))
         new_id = cur.fetchone()[0]
         conn.commit()
         cur.close(); conn.close()
         return jsonify({"ok": True, "id": new_id, "pct_estimado": pct_estimado, "nota_claude": nota})
     except Exception as e:
+        storage.borrar(imagen_key)
         return error_db(f"subir foto {codigo}", e, msg="No se pudo guardar la foto en la base de datos. Intentá de nuevo.")
 
 
@@ -1994,12 +2031,14 @@ def eliminar_foto(foto_id):
     try:
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("DELETE FROM fotos_obra WHERE id = %s", (foto_id,))
-        borrados = cur.rowcount
+        cur.execute("DELETE FROM fotos_obra WHERE id = %s RETURNING imagen_key", (foto_id,))
+        row = cur.fetchone()
         conn.commit()
         cur.close(); conn.close()
-        if borrados == 0:
+        if not row:
             return jsonify({"ok": False, "msg": "El registro ya no existe (no se borró nada)."}), 404
+        if row[0]:
+            storage.borrar(row[0])
         return jsonify({"ok": True})
     except Exception as e:
         return error_db(f"eliminar foto {foto_id}", e, msg="No se pudo eliminar. Intentá de nuevo.")
@@ -2115,15 +2154,17 @@ def get_gastos(codigo):
 
 @app.route("/api/gastos/comprobante/<int:gasto_id>")
 def get_comprobante(gasto_id):
-    """Devuelve el comprobante base64 de un gasto específico."""
+    """Devuelve el comprobante: URL firmada del bucket, o base64 si es un registro viejo."""
     if not puede_ver_proyecto(proyecto_de_registro("gastos_manuales", gasto_id)):
         return no_autorizado()
     try:
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("SELECT comprobante_b64, comprobante_tipo FROM gastos_manuales WHERE id = %s", (gasto_id,))
+        cur.execute("SELECT comprobante_b64, comprobante_tipo, comprobante_key FROM gastos_manuales WHERE id = %s", (gasto_id,))
         row = cur.fetchone()
         cur.close(); conn.close()
+        if row and row[2] and storage.habilitado():
+            return jsonify({"url": storage.url_firmada(row[2]), "tipo": row[1]})
         if not row or not row[0]:
             return jsonify({"error": "Sin comprobante"}), 404
         return jsonify({"comprobante_b64": row[0], "tipo": row[1]})
@@ -2157,12 +2198,21 @@ def agregar_gasto():
 
     comprobante_b64 = None
     comprobante_tipo = None
+    comprobante_key = None
 
     if archivo and archivo.filename:
         ext = archivo.filename.rsplit(".", 1)[-1].lower()
         file_bytes = archivo.read()
-        comprobante_b64 = base64.b64encode(file_bytes).decode("utf-8")
         comprobante_tipo = "pdf" if ext == "pdf" else "img"
+        if storage.habilitado():
+            try:
+                comprobante_key = storage.subir(storage.nueva_llave("comprobantes", codigo, ext),
+                                                file_bytes, storage.content_type_de(ext))
+            except Exception as e:
+                print(f"[GASTOS] Error subiendo comprobante al bucket: {e}")
+                return jsonify({"ok": False, "msg": "No se pudo guardar el comprobante en el almacenamiento"}), 500
+        else:
+            comprobante_b64 = base64.b64encode(file_bytes).decode("utf-8")
 
     try:
         conn = get_db()
@@ -2170,11 +2220,11 @@ def agregar_gasto():
         cur.execute("""
             INSERT INTO gastos_manuales
                 (proyecto_codigo, fecha, partida_codigo, partida_nombre,
-                 descripcion, monto, tipo, comprobante_b64, comprobante_tipo)
-            VALUES (%s, %s::date, %s, %s, %s, %s, %s, %s, %s)
+                 descripcion, monto, tipo, comprobante_b64, comprobante_tipo, comprobante_key)
+            VALUES (%s, %s::date, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id
         """, (codigo, fecha or "today", partida_codigo, partida_nombre,
-              descripcion, monto_num, tipo, comprobante_b64, comprobante_tipo))
+              descripcion, monto_num, tipo, comprobante_b64, comprobante_tipo, comprobante_key))
         new_id = cur.fetchone()[0]
         conn.commit()
         cur.close(); conn.close()
@@ -2192,6 +2242,7 @@ def agregar_gasto():
 
         return jsonify({"ok": True, "id": new_id})
     except Exception as e:
+        storage.borrar(comprobante_key)
         return error_db(f"agregar gasto {codigo}", e, msg="No se pudo registrar el gasto en la base de datos. Intentá de nuevo.")
 
 
@@ -2203,12 +2254,14 @@ def eliminar_gasto(gasto_id):
     try:
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("DELETE FROM gastos_manuales WHERE id = %s", (gasto_id,))
-        borrados = cur.rowcount
+        cur.execute("DELETE FROM gastos_manuales WHERE id = %s RETURNING comprobante_key", (gasto_id,))
+        row = cur.fetchone()
         conn.commit()
         cur.close(); conn.close()
-        if borrados == 0:
+        if not row:
             return jsonify({"ok": False, "msg": "El registro ya no existe (no se borró nada)."}), 404
+        if row[0]:
+            storage.borrar(row[0])
         return jsonify({"ok": True})
     except Exception as e:
         return error_db(f"eliminar gasto {gasto_id}", e, msg="No se pudo eliminar. Intentá de nuevo.")
@@ -2311,7 +2364,7 @@ def get_informe_data(codigo_proyecto):
         conn = get_db()
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute("""
-            SELECT id, fecha, capitulo, nota, imagen_b64, pct_confirmado
+            SELECT id, fecha, capitulo, nota, imagen_b64, imagen_key, pct_confirmado
             FROM fotos_obra WHERE proyecto_codigo = %s AND aprobado = TRUE
             ORDER BY fecha DESC LIMIT 6
         """, (codigo_proyecto,))
@@ -2667,11 +2720,13 @@ def generar_pdf_informe(codigo_proyecto, tipo="completo"):
             foto_pair = []
             for f in fotos:
                 try:
-                    img_data = f.get("imagen_b64") or f.get("imagen_b64".lower())
-                    if not img_data:
-                        print(f"[PDF] Foto {f.get('id')} sin imagen_b64, keys: {list(f.keys())}")
+                    if f.get("imagen_key") and storage.habilitado():
+                        img_bytes = storage.descargar(f["imagen_key"])
+                    elif f.get("imagen_b64"):
+                        img_bytes = base64.b64decode(f["imagen_b64"])
+                    else:
+                        print(f"[PDF] Foto {f.get('id')} sin imagen")
                         continue
-                    img_bytes = base64.b64decode(img_data)
                     img = RLImage(io.BytesIO(img_bytes), width=7.8*cm, height=5.2*cm)
                     fecha_obj = f.get("fecha")
                     fecha_str = fecha_obj.strftime("%d/%m/%Y") if hasattr(fecha_obj, "strftime") else str(fecha_obj or "")
