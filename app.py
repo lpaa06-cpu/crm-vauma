@@ -3,12 +3,13 @@ import xmlrpc.client
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from datetime import datetime, date
-import io, os, json, re, base64, hashlib, hmac, secrets, time, html
+import io, os, json, re, base64, hashlib
 import pandas as pd
 from werkzeug.security import generate_password_hash, check_password_hash
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from urllib.parse import urlparse
+import hmac, secrets, time, html
 
 app = Flask(__name__)
 _secret = os.environ.get("SECRET_KEY", "")
@@ -332,7 +333,8 @@ def save_proyecto_db(codigo, nombre, cliente, partidas, email_cliente="", telefo
             INSERT INTO proyectos (codigo, nombre, cliente, partidas, email_cliente, telefono_cliente)
             VALUES (%s, %s, %s, %s, %s, %s)
             ON CONFLICT (codigo) DO UPDATE
-            SET nombre=EXCLUDED.nombre, cliente=EXCLUDED.cliente, partidas=EXCLUDED.partidas
+            SET nombre=EXCLUDED.nombre, cliente=EXCLUDED.cliente, partidas=EXCLUDED.partidas,
+                email_cliente=EXCLUDED.email_cliente, telefono_cliente=EXCLUDED.telefono_cliente
         """, (codigo, nombre, cliente, json.dumps(partidas), email_cliente, telefono_cliente))
         conn.commit()
         cur.close(); conn.close()
@@ -1100,101 +1102,37 @@ def lista_proyectos():
 
 @app.route("/api/admin/actualizar-contacto", methods=["POST"])
 def actualizar_contacto():
-    """Actualiza email y/o teléfono del cliente de cualquier proyecto (base o dinámico)."""
-    data = request.json or {}
-    codigo = (data.get("codigo") or "").strip().upper()
+    """Actualiza email y teléfono del cliente de cualquier proyecto (base o dinámico)."""
+    data = request.json
+    codigo = data.get("codigo", "").strip().upper()
+    email = data.get("email_cliente", "").strip()
+    telefono = data.get("telefono_cliente", "").strip()
+
     if not codigo:
         return jsonify({"ok": False, "msg": "Falta código"}), 400
     if not es_staff() or es_residente() or not puede_ver_proyecto(codigo):
         return no_autorizado()
-    proyectos = get_proyectos()
-    if codigo not in proyectos:
-        return jsonify({"ok": False, "msg": "Proyecto no encontrado"}), 404
-    if not upsert_proyecto_base(codigo, proyectos[codigo]):
-        return jsonify({"ok": False, "msg": "No se pudo guardar en la base de datos"}), 500
 
-    sets, params = [], []
-    if "email_cliente" in data:
-        sets.append("email_cliente = %s"); params.append((data.get("email_cliente") or "").strip())
-    if "telefono_cliente" in data:
-        sets.append("telefono_cliente = %s"); params.append((data.get("telefono_cliente") or "").strip())
-    if not sets:
-        return jsonify({"ok": False, "msg": "Sin cambios"}), 400
     try:
         conn = get_db()
         cur = conn.cursor()
-        cur.execute(f"UPDATE proyectos SET {', '.join(sets)} WHERE codigo = %s", params + [codigo])
+        # Upsert — funciona para proyectos base y dinámicos
+        cur.execute("""
+            INSERT INTO proyectos (codigo, nombre, cliente, partidas, email_cliente, telefono_cliente)
+            VALUES (%s, %s, %s, %s::jsonb, %s, %s)
+            ON CONFLICT (codigo) DO UPDATE
+            SET email_cliente = EXCLUDED.email_cliente,
+                telefono_cliente = EXCLUDED.telefono_cliente
+        """, (codigo,
+              get_proyectos().get(codigo, {}).get("nombre", codigo),
+              get_proyectos().get(codigo, {}).get("cliente", ""),
+              json.dumps(get_proyectos().get(codigo, {}).get("partidas", [])),
+              email, telefono))
         conn.commit()
         cur.close(); conn.close()
         return jsonify({"ok": True})
     except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)[:200]}), 500
-
-
-def upsert_proyecto_base(codigo, p):
-    """Asegura que el proyecto tenga fila en la tabla proyectos (los proyectos base viven en código)."""
-    if not DATABASE_URL:
-        return False
-    try:
-        conn = get_db()
-        cur = conn.cursor()
-        cur.execute("""
-            INSERT INTO proyectos (codigo, nombre, cliente, partidas)
-            VALUES (%s, %s, %s, %s::jsonb)
-            ON CONFLICT (codigo) DO NOTHING
-        """, (codigo, p.get("nombre", codigo), p.get("cliente", ""), json.dumps(p.get("partidas", []))))
-        conn.commit()
-        cur.close(); conn.close()
-        return True
-    except Exception as e:
-        print(f"[DB] Error upsert proyecto {codigo}: {e}")
-        return False
-
-
-def proyectos_sin_clave_cliente():
-    """Códigos de proyecto cuyo cliente todavía entra sin clave."""
-    proyectos = get_proyectos()
-    con_clave = set()
-    if DATABASE_URL:
-        try:
-            conn = get_db()
-            cur = conn.cursor()
-            cur.execute("SELECT codigo FROM proyectos WHERE COALESCE(clave_cliente_hash, '') <> ''")
-            con_clave = {r[0] for r in cur.fetchall()}
-            cur.close(); conn.close()
-        except Exception as e:
-            print(f"[DB] Error leyendo claves de cliente: {e}")
-    return {c for c in proyectos if c not in con_clave}
-
-
-@app.route("/api/admin/clave-cliente", methods=["POST"])
-def asignar_clave_cliente():
-    """Asigna o cambia la clave con la que el cliente entra a su proyecto. Si no se envía clave, se genera una."""
-    if not tiene_modulo("crear_proyectos"):
-        return no_autorizado()
-    data = request.json or {}
-    codigo = (data.get("codigo") or "").strip().upper()
-    proyectos = get_proyectos()
-    if codigo not in proyectos:
-        return jsonify({"ok": False, "msg": "Proyecto no encontrado"}), 404
-    clave = (data.get("clave") or "").strip()
-    if not clave:
-        clave = "-".join(secrets.token_hex(2).upper() for _ in range(3))  # ej. 4F2A-91C0-7B3D
-    if len(clave) < 6:
-        return jsonify({"ok": False, "msg": "La clave debe tener al menos 6 caracteres"}), 400
-    if not upsert_proyecto_base(codigo, proyectos[codigo]):
-        return jsonify({"ok": False, "msg": "No se pudo guardar en la base de datos"}), 500
-    try:
-        conn = get_db()
-        cur = conn.cursor()
-        cur.execute("UPDATE proyectos SET clave_cliente_hash = %s WHERE codigo = %s",
-                    (hash_password(clave), codigo))
-        conn.commit()
-        cur.close(); conn.close()
-    except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)[:200]}), 500
-    # La clave solo se muestra una vez: se guarda únicamente su hash.
-    return jsonify({"ok": True, "codigo": codigo, "clave": clave})
+        return jsonify({"ok": False, "msg": str(e)}), 500
 
 
 @app.route("/api/admin/eliminar-proyecto/<codigo>", methods=["DELETE"])
@@ -2018,7 +1956,7 @@ def aprobar_foto():
                     proyectos = get_proyectos()
                     nombre_proy = proyectos.get(codigo_proy, {}).get("nombre", codigo_proy)
                     enviar_notificacion_email(email, nombre_cli, nombre_proy, "foto",
-                        f"Nueva foto aprobada del capítulo <strong>{html.escape(capitulo or '')}</strong> con avance de <strong>{html.escape(str(pct_confirmado))}%</strong>.")
+                        f"Nueva foto aprobada del capítulo <strong>{capitulo}</strong> con avance de <strong>{pct_confirmado}%</strong>.")
             except Exception as e3:
                 print(f"[APROBAR] Error en notificación: {e3}")
 
@@ -2926,6 +2864,74 @@ def exportar_mpp(codigo):
         mimetype="application/xml",
         headers={"Content-Disposition": f"attachment; filename={filename}"}
     )
+
+# ── Clave de acceso del cliente ──────────────────────────────
+
+def upsert_proyecto_base(codigo, p):
+    """Asegura que el proyecto tenga fila en la tabla proyectos (los proyectos base viven en código)."""
+    if not DATABASE_URL:
+        return False
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO proyectos (codigo, nombre, cliente, partidas)
+            VALUES (%s, %s, %s, %s::jsonb)
+            ON CONFLICT (codigo) DO NOTHING
+        """, (codigo, p.get("nombre", codigo), p.get("cliente", ""), json.dumps(p.get("partidas", []))))
+        conn.commit()
+        cur.close(); conn.close()
+        return True
+    except Exception as e:
+        print(f"[DB] Error upsert proyecto {codigo}: {e}")
+        return False
+
+
+def proyectos_sin_clave_cliente():
+    """Códigos de proyecto cuyo cliente todavía entra sin clave."""
+    proyectos = get_proyectos()
+    con_clave = set()
+    if DATABASE_URL:
+        try:
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute("SELECT codigo FROM proyectos WHERE COALESCE(clave_cliente_hash, '') <> ''")
+            con_clave = {r[0] for r in cur.fetchall()}
+            cur.close(); conn.close()
+        except Exception as e:
+            print(f"[DB] Error leyendo claves de cliente: {e}")
+    return {c for c in proyectos if c not in con_clave}
+
+
+@app.route("/api/admin/clave-cliente", methods=["POST"])
+def asignar_clave_cliente():
+    """Asigna o cambia la clave con la que el cliente entra a su proyecto. Si no se envía clave, se genera una."""
+    if not tiene_modulo("crear_proyectos"):
+        return no_autorizado()
+    data = request.json or {}
+    codigo = (data.get("codigo") or "").strip().upper()
+    proyectos = get_proyectos()
+    if codigo not in proyectos:
+        return jsonify({"ok": False, "msg": "Proyecto no encontrado"}), 404
+    clave = (data.get("clave") or "").strip()
+    if not clave:
+        clave = "-".join(secrets.token_hex(2).upper() for _ in range(3))  # ej. 4F2A-91C0-7B3D
+    if len(clave) < 6:
+        return jsonify({"ok": False, "msg": "La clave debe tener al menos 6 caracteres"}), 400
+    if not upsert_proyecto_base(codigo, proyectos[codigo]):
+        return jsonify({"ok": False, "msg": "No se pudo guardar en la base de datos"}), 500
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("UPDATE proyectos SET clave_cliente_hash = %s WHERE codigo = %s",
+                    (hash_password(clave), codigo))
+        conn.commit()
+        cur.close(); conn.close()
+    except Exception as e:
+        return jsonify({"ok": False, "msg": str(e)[:200]}), 500
+    # La clave solo se muestra una vez: se guarda únicamente su hash.
+    return jsonify({"ok": True, "codigo": codigo, "clave": clave})
+
 
 # ═══════════════════════════════════════════════════════════════
 # MÓDULO: GESTIÓN DE USUARIOS
