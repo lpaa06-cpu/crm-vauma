@@ -390,6 +390,16 @@
 <!-- MODAL EDITAR PRESUPUESTO (agregar/eliminar/modificar partidas — solo admin_principal) -->
 <div class="modal-overlay" id="modal-editar-presupuesto-overlay">
   <div class="modal">
+<div class="modal-overlay" id="modal-historial-overlay" onclick="if(event.target===this)cerrarHistorial()">
+  <div class="modal">
+    <div class="modal-header">
+      <div class="modal-title" id="hist-titulo">🕘 Historial</div>
+      <button class="modal-close" onclick="cerrarHistorial()">×</button>
+    </div>
+    <div class="modal-body" id="hist-contenido" style="max-height:65vh;overflow-y:auto"></div>
+  </div>
+</div>
+
     <div class="modal-header">
       <div class="modal-title" id="ep-titulo">✏️ Editar Presupuesto</div>
       <button class="modal-close" onclick="cerrarModalEditarPresupuesto()">×</button>
@@ -515,6 +525,7 @@
             <div style="font-size:11px;color:var(--text3)">Hacé clic en un capítulo para editar el avance</div>
             <button class="btn-obra" onclick="regenerarCronograma()" id="btn-regenerar-crono">↺ Regenerar</button>
             <button class="btn-obra" onclick="descargarMPP()" title="Exportar a Microsoft Project">📅 Exportar MPP</button>
+            <button class="btn-obra" onclick="verHistorial('cronograma')" title="Cambios de fechas y avance">🕘 Historial</button>
           </div>
           <div class="gantt-wrap">
             <div class="gantt-header">
@@ -544,6 +555,10 @@
               <input type="date" id="fecha-real-ini" class="input-obra">
             </div>
           </div>
+          <div style="margin-bottom:12px">
+            <div style="font-size:10px;color:var(--text3);margin-bottom:4px">RAZÓN DEL CAMBIO (obligatoria si cambiás fechas)</div>
+            <textarea id="avance-razon" class="input-obra" style="width:100%;min-height:48px;resize:vertical;font-family:inherit" placeholder="Ej.: inicio real se atrasó por lluvias / entrega de material"></textarea>
+          </div>
           <div style="display:flex;gap:8px;justify-content:flex-end">
             <button class="btn-obra" onclick="cerrarEditorAvance()">Cancelar</button>
             <button class="btn-obra-primary" onclick="guardarAvance()">Guardar</button>
@@ -555,7 +570,10 @@
       <div class="obra-panel" id="opanel-fotos">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
           <div style="font-size:11px;color:var(--text3)" id="fotos-count">—</div>
-          <button class="btn-obra-primary" onclick="abrirSubirFoto()">📷 Subir foto</button>
+          <div style="display:flex;gap:8px">
+            <button class="btn-obra" onclick="verHistorial('fotos')" title="Aprobaciones de fotos">🕘 Historial</button>
+            <button class="btn-obra-primary" onclick="abrirSubirFoto()">📷 Subir foto</button>
+          </div>
         </div>
         <div id="fotos-subir" style="display:none;background:var(--bg3);border:1px solid var(--border);border-radius:8px;padding:16px;margin-bottom:16px">
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px">
@@ -658,8 +676,11 @@
         </div>
         <!-- Resumen total manual -->
         <div id="gastos-resumen" style="display:none;background:rgba(232,160,32,0.08);border:1px solid rgba(232,160,32,0.2);border-radius:8px;padding:12px 16px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center">
-          <span style="font-size:12px;color:var(--text2)">Total gastos manuales registrados</span>
+          <span style="font-size:12px;color:var(--text2)">Total gastos manuales aprobados <span id="gastos-pendientes-info" style="color:var(--text3)"></span></span>
           <span style="font-size:16px;font-weight:700;font-family:var(--mono);color:var(--brand)" id="gastos-total-num">₡0</span>
+        </div>
+        <div style="display:flex;justify-content:flex-end;margin-bottom:8px">
+          <button class="btn-obra" onclick="verHistorial('gastos')" title="Aprobaciones, rechazos y eliminaciones">🕘 Historial</button>
         </div>
         <div id="gastos-lista"></div>
         <div id="gastos-vacio" style="text-align:center;padding:24px;color:var(--text3);display:none">Sin gastos manuales registrados</div>
@@ -687,6 +708,7 @@
           <input type="number" id="lb-pct-input" min="0" max="100" class="input-obra" style="width:80px;text-align:center;font-size:18px;font-weight:700">
           <span style="font-size:14px;color:var(--text2)">%</span>
         </div>
+        <textarea id="lb-razon" class="input-obra" style="width:100%;min-height:48px;resize:vertical;font-family:inherit;margin-bottom:10px" placeholder="Razón de la aprobación (obligatoria). Ej.: verificado en visita del martes"></textarea>
         <button class="btn-obra-primary" style="width:100%" onclick="confirmarAprobacion()">✅ Aprobar avance</button>
       </div>
     </div>
@@ -773,6 +795,7 @@
 </div>
 
 <script>
+function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 let session={admin:false,proyectos:[],proyectoActual:null,tabActual:"cliente",rol:"",modulos:[],proyectosAsignados:null};
 let modalTab="excel";
 let partidasExcel=[];
@@ -1505,10 +1528,13 @@ async function generarCronograma(){
   if(window._puedeEditarCronograma === false){ alert("No tenés permiso para generar el cronograma."); return; }
   const fecha = document.getElementById("fecha-inicio-obra").value;
   if(!fecha){ alert("Seleccioná una fecha de inicio"); return; }
+  const razonEl = document.getElementById("regenerar-razon");
+  const razon = razonEl ? (razonEl.value||"").trim() : "";
+  if(razonEl && !razon){ alert("Indicá la razón para regenerar el cronograma."); razonEl.focus(); return; }
   document.getElementById("cronograma-vacio").innerHTML = `<div class="loading"><div class="spinner"></div> Claude está generando el cronograma...</div>`;
   const res = await fetch("/api/cronograma/generar", {
     method:"POST", headers:{"Content-Type":"application/json"},
-    body: JSON.stringify({codigo: obraProyecto, fecha_inicio: fecha})
+    body: JSON.stringify({codigo: obraProyecto, fecha_inicio: fecha, razon})
   });
   const data = await res.json();
   if(data.ok){
@@ -1531,7 +1557,8 @@ function regenerarCronograma(){
       <input type="date" class="input-obra" id="fecha-inicio-obra" style="width:160px" value="${new Date().toISOString().split('T')[0]}">
       <button class="btn-obra-primary" onclick="generarCronograma()">✨ Generar con Claude</button>
       <button class="btn-obra" onclick="cargarCronograma()">Cancelar</button>
-    </div>`;
+    </div>
+    <textarea id="regenerar-razon" class="input-obra" style="width:100%;max-width:480px;min-height:48px;margin-top:10px;resize:vertical;font-family:inherit" placeholder="Razón para regenerar el cronograma (obligatoria)"></textarea>`;
 }
 
 function abrirEditorAvance(i){
@@ -1544,6 +1571,7 @@ function abrirEditorAvance(i){
   document.getElementById("num-pct").value = cap.pct_avance||0;
   document.getElementById("sel-estado").value = cap.estado||"pendiente";
   document.getElementById("fecha-real-ini").value = cap.fecha_inicio_real||"";
+  document.getElementById("avance-razon").value = "";
   document.getElementById("editor-avance").scrollIntoView({behavior:"smooth",block:"nearest"});
 }
 
@@ -1557,15 +1585,22 @@ async function guardarAvance(){
   const pct = parseInt(document.getElementById("num-pct").value)||0;
   const estado = document.getElementById("sel-estado").value;
   const fechaRealIni = document.getElementById("fecha-real-ini").value;
+  const razon = (document.getElementById("avance-razon").value||"").trim();
+  const fechaAnterior = (obraCapituloEditando.fecha_inicio_real||"").slice(0,10);
+  if(fechaRealIni !== fechaAnterior && !razon){
+    alert("Cambiaste la fecha real de inicio: indicá la razón del cambio.");
+    document.getElementById("avance-razon").focus();
+    return;
+  }
   const res = await fetch("/api/cronograma/actualizar", {
     method:"POST", headers:{"Content-Type":"application/json"},
-    body: JSON.stringify({id: obraCapituloEditando.id, pct_avance: pct, estado, fecha_inicio_real: fechaRealIni||null})
+    body: JSON.stringify({id: obraCapituloEditando.id, pct_avance: pct, estado, fecha_inicio_real: fechaRealIni||null, razon})
   });
-  const data = await res.json();
+  const data = await res.json().catch(()=>({}));
   if(data.ok){
     cerrarEditorAvance();
     await cargarCronograma();
-  } else { alert("Error al guardar"); }
+  } else { alert("Error al guardar: " + (data.msg||"desconocido")); }
 }
 
 // ── FOTOS ────────────────────────────────────────────────
@@ -1654,6 +1689,7 @@ function abrirLightbox(id, capitulo, fecha, pct, nota, aprobado){
   if(session.admin && !aprobado){
     aprobarPanel.style.display = "block";
     document.getElementById("lb-pct-input").value = pct != null ? pct : 0;
+    document.getElementById("lb-razon").value = "";
   } else {
     aprobarPanel.style.display = "none";
   }
@@ -1675,13 +1711,15 @@ function abrirLightbox(id, capitulo, fecha, pct, nota, aprobado){
 async function confirmarAprobacion(){
   if(!lightboxFotoId) return;
   const pct = parseInt(document.getElementById("lb-pct-input").value) || 0;
+  const razon = (document.getElementById("lb-razon").value||"").trim();
+  if(!razon){ alert("Indicá la razón de la aprobación."); document.getElementById("lb-razon").focus(); return; }
   const btn = document.querySelector("#lb-aprobar-panel .btn-obra-primary");
   btn.textContent = "Guardando...";
   btn.disabled = true;
   try {
     const res = await fetch("/api/fotos/aprobar", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({id: lightboxFotoId, pct_confirmado: pct})
+      body: JSON.stringify({id: lightboxFotoId, pct_confirmado: pct, razon})
     });
     if(!res.ok){
       const txt = await res.text();
@@ -1756,9 +1794,12 @@ async function eliminarBitacora(id){
 async function aprobarFoto(id, pctEstimado){
   const pct = prompt(`Claude estimó ${pctEstimado}%. ¿Confirmás ese % de avance? (editá si querés):`, pctEstimado);
   if(pct===null) return;
-  const res = await fetch("/api/fotos/aprobar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id,pct_confirmado:parseInt(pct)||0})});
+  const razon = (prompt("Razón de la aprobación (obligatoria):")||"").trim();
+  if(!razon){ alert("La aprobación requiere una razón."); return; }
+  const res = await fetch("/api/fotos/aprobar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id,pct_confirmado:parseInt(pct)||0,razon})});
   const data = await res.json();
   if(data.ok){ await cargarFotos(); await cargarCronograma(); }
+  else alert("Error: " + (data.msg||"desconocido"));
 }
 
 // ── BITÁCORA ─────────────────────────────────────────────
@@ -2250,6 +2291,7 @@ async function guardarGasto(){
       document.getElementById("gasto-desc").value = "";
       document.getElementById("gasto-monto").value = "";
       document.getElementById("gasto-comprobante").value = "";
+      if(data.estado === "pendiente") alert("Gasto registrado. Queda pendiente hasta que el administrador principal lo apruebe.");
       document.getElementById("gasto-comprobante-preview").innerHTML = `<span style="font-size:18px">📎</span><span style="font-size:12px;color:var(--text3);margin-left:8px">Adjuntar imagen o PDF</span>`;
       await cargarGastos();
       // Recargar proyectos para actualizar totales en dashboard
@@ -2279,8 +2321,18 @@ async function cargarGastos(){
   vacio.style.display = "none";
   resumen.style.display = "flex";
 
-  const total = gastos.reduce((s,g)=>s+parseFloat(g.monto),0);
+  const aprobados = gastos.filter(g=>(g.estado||"aprobado")==="aprobado");
+  const pendientes = gastos.filter(g=>g.estado==="pendiente");
+  const total = aprobados.reduce((s,g)=>s+parseFloat(g.monto),0);
   document.getElementById("gastos-total-num").textContent = fmt(total);
+  document.getElementById("gastos-pendientes-info").textContent = pendientes.length
+    ? `· ${pendientes.length} pendiente${pendientes.length!==1?"s":""} por ${fmt(pendientes.reduce((s,g)=>s+parseFloat(g.monto),0))}` : "";
+  const puedeRevisar = session.rol === "admin_principal";
+  const estadoBadge = {
+    pendiente: `<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(232,160,32,0.15);color:var(--brand)">⏳ Pendiente</span>`,
+    rechazado: `<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(220,60,60,0.15);color:var(--red2)">✕ Rechazado</span>`,
+    aprobado: ""
+  };
 
   const tipoIcon = {efectivo:"💵",transferencia:"🏦",deposito:"📋",sinpe:"📱",cheque:"📝"};
 
@@ -2292,17 +2344,65 @@ async function cargarGastos(){
           <span style="font-size:10px;color:var(--text3)">${fmtFechaCorta(g.fecha)}</span>
           <span style="font-size:10px;color:var(--text3)">${tipoIcon[g.tipo]||""} ${g.tipo}</span>
           ${g.comprobante_tipo?`<button onclick="verComprobante(${g.id},'${g.comprobante_tipo}')" style="background:none;border:none;color:var(--brand);cursor:pointer;font-size:11px;padding:0">📎 Ver</button>`:""}
+          ${estadoBadge[g.estado||"aprobado"]||""}
         </div>
-        <div style="font-size:13px;color:var(--text);margin-bottom:2px">${g.descripcion}</div>
-        <div style="font-size:14px;font-weight:700;font-family:var(--mono);color:var(--brand)">₡${parseFloat(g.monto).toLocaleString("es-CR")}</div>
+        <div style="font-size:13px;color:var(--text);margin-bottom:2px;${g.estado==="rechazado"?"text-decoration:line-through;opacity:0.6":""}">${esc(g.descripcion)}</div>
+        <div style="font-size:14px;font-weight:700;font-family:var(--mono);color:var(--brand);${g.estado!=="aprobado"&&g.estado?"opacity:0.6":""}">₡${parseFloat(g.monto).toLocaleString("es-CR")}</div>
+        ${g.registrado_por?`<div style="font-size:10px;color:var(--text3)">Registró: ${esc(g.registrado_por)}${g.revisado_por?` · Revisó: ${esc(g.revisado_por)}`:""}</div>`:""}
+        ${puedeRevisar && g.estado==="pendiente"?`<div style="display:flex;gap:6px;margin-top:6px">
+          <button class="btn-obra-primary" style="font-size:11px;padding:4px 10px" onclick="revisarGasto(${g.id},'aprobar')">✅ Aprobar</button>
+          <button class="btn-obra" style="font-size:11px;padding:4px 10px;color:var(--red2)" onclick="revisarGasto(${g.id},'rechazar')">✕ Rechazar</button>
+        </div>`:""}
       </div>
       <button onclick="eliminarGasto(${g.id})" style="background:none;border:none;color:var(--text3);cursor:pointer;font-size:14px;padding:4px" title="Eliminar">🗑</button>
     </div>`).join("");
 }
 
+async function revisarGasto(id, accion){
+  const razon = (prompt(`Razón para ${accion} este gasto (obligatoria):`)||"").trim();
+  if(!razon){ alert("Se requiere una razón."); return; }
+  const res = await fetch("/api/gastos/revisar", {method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({id, accion, razon})});
+  const data = await res.json().catch(()=>({}));
+  if(data.ok){ await cargarGastos(); cargarProyectos(); }
+  else alert("Error: " + (data.msg||"desconocido"));
+}
+
+const HIST_TITULOS = {cronograma:"📅 Historial del cronograma", fotos:"📷 Historial de aprobación de fotos", gastos:"💵 Historial de gastos"};
+const HIST_ACCIONES = {cambio_fechas:"Cambio de fechas", cambio_avance:"Cambio de avance", generado:"Cronograma generado",
+  regenerado:"Cronograma regenerado", aprobacion:"Aprobación", rechazo:"Rechazo", eliminacion:"Eliminación",
+  registro:"Registro (pendiente)", registro_aprobado:"Registro (aprobado)"};
+
+async function verHistorial(modulo){
+  if(!obraProyecto) return;
+  document.getElementById("hist-titulo").textContent = HIST_TITULOS[modulo] || "🕘 Historial";
+  const cont = document.getElementById("hist-contenido");
+  cont.innerHTML = `<div class="loading"><div class="spinner"></div> Cargando...</div>`;
+  document.getElementById("modal-historial-overlay").classList.add("open");
+  try {
+    const res = await fetch(`/api/historial/${obraProyecto}?modulo=${modulo}`);
+    const data = await res.json();
+    if(!data.ok){ cont.innerHTML = `<div style="color:var(--text3)">${esc(data.msg||"No se pudo cargar el historial")}</div>`; return; }
+    if(!data.historial.length){ cont.innerHTML = `<div style="color:var(--text3);text-align:center;padding:16px">Sin cambios registrados todavía</div>`; return; }
+    cont.innerHTML = data.historial.map(h=>`
+      <div class="bitacora-entry">
+        <div class="bitacora-meta">${esc(h.fecha)} · ${esc(h.usuario||"")} · <strong>${esc(HIST_ACCIONES[h.accion]||h.accion)}</strong></div>
+        ${h.razon?`<div style="font-size:13px;color:var(--text);margin:4px 0">“${esc(h.razon)}”</div>`:""}
+        <ul style="margin:4px 0 0 16px;padding:0;font-size:12px;color:var(--text2)">${(h.cambios||[]).map(c=>`<li>${esc(c)}</li>`).join("")}</ul>
+      </div>`).join("");
+  } catch(e){
+    cont.innerHTML = `<div style="color:var(--text3)">Error de conexión: ${esc(e.message)}</div>`;
+  }
+}
+
+function cerrarHistorial(){
+  document.getElementById("modal-historial-overlay").classList.remove("open");
+}
+
 async function eliminarGasto(id){
-  if(!confirm("¿Eliminar este gasto? Esta acción no se puede deshacer.")) return;
-  const res = await fetch(`/api/gastos/eliminar/${id}`, {method:"DELETE"});
+  const razon = (prompt("¿Eliminar este gasto? Esta acción no se puede deshacer.\nIndicá la razón (obligatoria):")||"").trim();
+  if(!razon) return;
+  const res = await fetch(`/api/gastos/eliminar/${id}`, {method:"DELETE", headers:{"Content-Type":"application/json"}, body: JSON.stringify({razon})});
   const data = await res.json();
   if(data.ok){ await cargarGastos(); cargarProyectos(); }
   else alert("Error: " + (data.msg||"desconocido"));
