@@ -596,7 +596,7 @@ def enviar_notificacion_email(email_destino, nombre_cliente, nombre_proyecto, ti
           </div>
           <p style="font-size:14px;color:#555;margin:0 0 24px">Puede revisar el estado completo de su proyecto ingresando al portal:</p>
           <div style="text-align:center;margin:0 0 24px">
-            <a href="https://urbanistykaconstruction.up.railway.app" style="background:#E8A020;color:#000;text-decoration:none;padding:12px 28px;border-radius:6px;font-weight:700;font-size:14px;display:inline-block">
+            <a href="https://vauma.up.railway.app" style="background:#E8A020;color:#000;text-decoration:none;padding:12px 28px;border-radius:6px;font-weight:700;font-size:14px;display:inline-block">
               Ver mi proyecto →
             </a>
           </div>
