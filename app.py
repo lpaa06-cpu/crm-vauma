@@ -582,8 +582,8 @@ def enviar_notificacion_email(email_destino, nombre_cliente, nombre_proyecto, ti
       <table width="580" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.1)">
         <!-- Header -->
         <tr><td style="background:#080e0a;padding:28px 32px;text-align:center">
-          <div style="font-size:22px;font-weight:700;color:#E8A020;letter-spacing:2px">URBANISTYKA</div>
-          <div style="font-size:11px;color:#94a896;letter-spacing:3px;margin-top:4px">CONSTRUCTORA</div>
+          <div style="font-size:22px;font-weight:700;color:#E8A020;letter-spacing:2px">VAUMA</div>
+          <div style="font-size:11px;color:#94a896;letter-spacing:3px;margin-top:4px">VARGAS ULLOA MAQUINARIA S.A.</div>
         </td></tr>
         <!-- Body -->
         <tr><td style="padding:32px">
@@ -604,7 +604,7 @@ def enviar_notificacion_email(email_destino, nombre_cliente, nombre_proyecto, ti
         </td></tr>
         <!-- Footer -->
         <tr><td style="background:#f0f0f0;padding:16px 32px;text-align:center">
-          <p style="font-size:11px;color:#999;margin:0">© 2026 Urbanistyka Constructora · Costa Rica</p>
+          <p style="font-size:11px;color:#999;margin:0">© 2026 Vargas Ulloa Maquinaria S.A. · Costa Rica</p>
           <p style="font-size:11px;color:#999;margin:4px 0 0">Este es un mensaje automático del sistema de control de obra.</p>
         </td></tr>
       </table>
@@ -2596,7 +2596,7 @@ from reportlab.graphics.shapes import Drawing, Rect, String, Line
 from reportlab.graphics.charts.barcharts import VerticalBarChart
 from reportlab.graphics import renderPDF
 
-# Colores corporativos Urbanistyka
+# Colores corporativos VAUMA
 URB_BLACK  = colors.HexColor("#2E2E2E")
 URB_DARK   = colors.HexColor("#0d1410")
 URB_GOLD   = colors.HexColor("#FFE500")
@@ -2739,7 +2739,7 @@ def build_header(canvas_obj, doc, proyecto_nombre, tipo_informe, logo_b64=None):
     canvas_obj.setFillColor(URB_GRAY)
     canvas_obj.setFont("Helvetica", 7)
     canvas_obj.drawString(1.5*cm, 3*mm,
-        f"Generado el {datetime.now().strftime('%d/%m/%Y %H:%M')}  |  Urbanistyka Constructora  |  Costa Rica")
+        f"Generado el {datetime.now().strftime('%d/%m/%Y %H:%M')}  |  Vargas Ulloa Maquinaria S.A.  |  Costa Rica")
     canvas_obj.drawRightString(w-1.5*cm, 3*mm, f"Pag. {canvas_obj.getPageNumber()}")
 
     canvas_obj.restoreState()
@@ -3109,7 +3109,7 @@ def generar_pdf_informe(codigo_proyecto, tipo="completo"):
     story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor("#dddddd")))
     story.append(Spacer(1, 4*mm))
     firma_data = [[
-        Paragraph("_________________________\n<b>Ing. Luis Alfaro Arguedas</b>\nCFIA IC-25146\nUrbanistyka Constructora",
+        Paragraph("_________________________\n<b>Ing. Luis Alfaro Arguedas</b>\nCFIA IC-25146\nVargas Ulloa Maquinaria S.A.",
             ParagraphStyle("firma", fontName="Helvetica", fontSize=8, leading=14, textColor=colors.HexColor("#333333"))),
         Paragraph(f"<b>San Rafael de Alajuela, {datetime.now().strftime('%d de %B de %Y')}</b>",
             ParagraphStyle("fecha_firma", fontName="Helvetica", fontSize=8, textColor=URB_GRAY, alignment=TA_RIGHT))
