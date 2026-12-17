@@ -1476,9 +1476,14 @@ Devolvé ÚNICAMENTE un JSON válido sin texto adicional ni backticks:
 {{"partidas": [{{"nombre": "Nombre del capítulo", "monto": 1234567}}, ...]}}"""
 
     try:
+        # Claude Opus 5.5: siempre piensa antes de responder, así que max_tokens
+        # cubre el razonamiento y la respuesta. "fallbacks" reintenta en otro
+        # modelo si un filtro de seguridad rechazara la solicitud.
         payload = json_lib.dumps({
-            "model": "claude-sonnet-4-6",
-            "max_tokens": 2000,
+            "model": "claude-opus-5-5",
+            "max_tokens": 16000,
+            "output_config": {"effort": "medium"},
+            "fallbacks": "default",
             "messages": [{"role": "user", "content": prompt}]
         }).encode('utf-8')
 
@@ -1491,14 +1496,20 @@ Devolvé ÚNICAMENTE un JSON válido sin texto adicional ni backticks:
             headers={
                 "Content-Type": "application/json",
                 "x-api-key": ANTHROPIC_KEY,
-                "anthropic-version": "2023-06-01"
+                "anthropic-version": "2023-06-01",
+                "anthropic-beta": "server-side-fallback-2026-07-01"
             },
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=150) as resp:
             result = json_lib.loads(resp.read().decode('utf-8'))
 
-        text = result["content"][0]["text"].strip()
+        if result.get("stop_reason") == "refusal":
+            raise Exception("Claude rechazó la solicitud")
+        # La respuesta trae bloques de razonamiento ("thinking") antes del texto:
+        # se toma solo el texto.
+        text = "".join(b.get("text", "") for b in result.get("content", [])
+                       if b.get("type") == "text").strip()
         text = text.replace("```json","").replace("```","").strip()
         parsed = json_lib.loads(text)
         partidas = parsed.get("partidas", [])
