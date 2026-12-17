@@ -1477,7 +1477,7 @@ Devolvé ÚNICAMENTE un JSON válido sin texto adicional ni backticks:
 
     try:
         payload = json_lib.dumps({
-            "model": "claude-sonnet-4-5",
+            "model": "claude-sonnet-4-6",
             "max_tokens": 2000,
             "messages": [{"role": "user", "content": prompt}]
         }).encode('utf-8')
