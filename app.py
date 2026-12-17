@@ -1408,6 +1408,19 @@ import urllib.request
 import urllib.parse
 import json as json_lib
 
+# ── CLAUDE: modelo y lectura de respuesta ──────────────────
+# Claude Opus 5.5 siempre razona antes de responder: la respuesta trae bloques
+# "thinking" antes del texto, y ese razonamiento cuenta dentro de max_tokens.
+CLAUDE_MODELO = "claude-opus-5-5"
+CLAUDE_HEADERS_EXTRA = {"anthropic-beta": "server-side-fallback-2026-07-01"}
+
+def claude_texto(result):
+    """Devuelve solo el texto de una respuesta de Claude (sin bloques de razonamiento)."""
+    if result.get("stop_reason") == "refusal":
+        raise Exception("Claude rechazó la solicitud")
+    return "".join(b.get("text", "") for b in result.get("content", [])
+                   if b.get("type") == "text").strip()
+
 @app.route("/api/admin/parsear-con-claude", methods=["POST"])
 def parsear_con_claude():
     """Usa Claude API para interpretar un Excel de presupuesto."""
@@ -1476,11 +1489,8 @@ Devolvé ÚNICAMENTE un JSON válido sin texto adicional ni backticks:
 {{"partidas": [{{"nombre": "Nombre del capítulo", "monto": 1234567}}, ...]}}"""
 
     try:
-        # Claude Opus 5.5: siempre piensa antes de responder, así que max_tokens
-        # cubre el razonamiento y la respuesta. "fallbacks" reintenta en otro
-        # modelo si un filtro de seguridad rechazara la solicitud.
         payload = json_lib.dumps({
-            "model": "claude-opus-5-5",
+            "model": CLAUDE_MODELO,
             "max_tokens": 16000,
             "output_config": {"effort": "medium"},
             "fallbacks": "default",
@@ -1497,19 +1507,14 @@ Devolvé ÚNICAMENTE un JSON válido sin texto adicional ni backticks:
                 "Content-Type": "application/json",
                 "x-api-key": ANTHROPIC_KEY,
                 "anthropic-version": "2023-06-01",
-                "anthropic-beta": "server-side-fallback-2026-07-01"
+                **CLAUDE_HEADERS_EXTRA
             },
             method="POST"
         )
         with urllib.request.urlopen(req, timeout=150) as resp:
             result = json_lib.loads(resp.read().decode('utf-8'))
 
-        if result.get("stop_reason") == "refusal":
-            raise Exception("Claude rechazó la solicitud")
-        # La respuesta trae bloques de razonamiento ("thinking") antes del texto:
-        # se toma solo el texto.
-        text = "".join(b.get("text", "") for b in result.get("content", [])
-                       if b.get("type") == "text").strip()
+        text = claude_texto(result)
         text = text.replace("```json","").replace("```","").strip()
         parsed = json_lib.loads(text)
         partidas = parsed.get("partidas", [])
@@ -1630,8 +1635,12 @@ Devuelve ÚNICAMENTE un JSON válido sin texto adicional ni backticks, con esta 
 
     try:
         payload = json_lib.dumps({
-            "model": "claude-sonnet-4-6",
-            "max_tokens": 8000,
+            "model": CLAUDE_MODELO,
+            "max_tokens": 32000,
+            # "low" mantiene el razonamiento corto: la respuesta es larga y
+            # gunicorn corta la solicitud a los 180 s.
+            "output_config": {"effort": "low"},
+            "fallbacks": "default",
             "messages": [{"role": "user", "content": content_blocks}]
         }).encode("utf-8")
 
@@ -1645,14 +1654,15 @@ Devuelve ÚNICAMENTE un JSON válido sin texto adicional ni backticks, con esta 
             headers={
                 "Content-Type": "application/json",
                 "x-api-key": ANTHROPIC_KEY,
-                "anthropic-version": "2023-06-01"
+                "anthropic-version": "2023-06-01",
+                **CLAUDE_HEADERS_EXTRA
             },
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=170) as resp:
             result = json_lib.loads(resp.read().decode("utf-8"))
 
-        text = result["content"][0]["text"].strip()
+        text = claude_texto(result)
         text = text.replace("```json", "").replace("```", "").strip()
         parsed = json_lib.loads(text)
 
@@ -1822,8 +1832,10 @@ Devolvé ÚNICAMENTE JSON válido sin backticks:
 
     try:
         payload = json_lib.dumps({
-            "model": "claude-sonnet-4-6",
-            "max_tokens": 3000,
+            "model": CLAUDE_MODELO,
+            "max_tokens": 16000,
+            "output_config": {"effort": "medium"},
+            "fallbacks": "default",
             "messages": [{"role": "user", "content": prompt}]
         }).encode("utf-8")
 
@@ -1831,13 +1843,13 @@ Devolvé ÚNICAMENTE JSON válido sin backticks:
         req = urllib.request.Request(
             "https://api.anthropic.com/v1/messages",
             data=payload,
-            headers={"Content-Type": "application/json", "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01"},
+            headers={"Content-Type": "application/json", "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", **CLAUDE_HEADERS_EXTRA},
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with urllib.request.urlopen(req, timeout=150) as resp:
             result = json_lib.loads(resp.read().decode("utf-8"))
 
-        text = result["content"][0]["text"].strip().replace("```json","").replace("```","").strip()
+        text = claude_texto(result).replace("```json","").replace("```","").strip()
         parsed = json_lib.loads(text)
 
         from datetime import date, timedelta
@@ -2169,8 +2181,10 @@ Devolvé ÚNICAMENTE un JSON sin backticks:
 El pct_avance debe ser un número entero entre 0 y 100."""
 
         payload = json_lib.dumps({
-            "model": "claude-sonnet-4-6",
-            "max_tokens": 500,
+            "model": CLAUDE_MODELO,
+            "max_tokens": 8000,
+            "output_config": {"effort": "medium"},
+            "fallbacks": "default",
             "messages": [{"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64_data}},
                 {"type": "text", "text": prompt_vision}
@@ -2181,12 +2195,12 @@ El pct_avance debe ser un número entero entre 0 y 100."""
         req = urllib.request.Request(
             "https://api.anthropic.com/v1/messages",
             data=payload,
-            headers={"Content-Type": "application/json", "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01"},
+            headers={"Content-Type": "application/json", "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", **CLAUDE_HEADERS_EXTRA},
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with urllib.request.urlopen(req, timeout=150) as resp:
             result = json_lib.loads(resp.read().decode("utf-8"))
-        text = result["content"][0]["text"].strip().replace("```json","").replace("```","").strip()
+        text = claude_texto(result).replace("```json","").replace("```","").strip()
         parsed = json_lib.loads(text)
         pct_estimado = parsed.get("pct_avance")
         observacion_claude = parsed.get("observacion", "")
