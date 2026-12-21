@@ -1411,7 +1411,7 @@ import json as json_lib
 # ── CLAUDE: modelo y lectura de respuesta ──────────────────
 # Claude Opus 5.5 siempre razona antes de responder: la respuesta trae bloques
 # "thinking" antes del texto, y ese razonamiento cuenta dentro de max_tokens.
-CLAUDE_MODELO = "claude-opus-5-5"
+CLAUDE_MODELO = "claude-opus-5-6"
 CLAUDE_HEADERS_EXTRA = {"anthropic-beta": "server-side-fallback-2026-07-01"}
 
 def claude_texto(result):
